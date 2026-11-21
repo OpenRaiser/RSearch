@@ -1,4 +1,4 @@
-# rsearch
+# RSearch
 
 [English](README.md)
 
