@@ -10,6 +10,33 @@
 
 你不用在每轮实验结束后再催一次。后台有两个会话：**worker** 负责试方案，**advisor** 负责看证据、建议下一轮试什么。随时打开 `.rsearch/STATUS.md`，就能看到项目目前达到了哪些目标，以及每项结论的证据。
 
+## 搜索的四个方面
+
+核心目标是持续、稳定地 scaling tokens：让尝试可比较，让独立实验及时推进，让证据指导下一步，并让探索跨会话接续。
+
+<table>
+  <tr><th>搜索空间</th><th>搜索速度</th></tr>
+  <tr>
+    <td><img src="docs/figures/search-space.png" alt="不同候选区域与已有探索痕迹，表现搜索空间。" width="360"></td>
+    <td><img src="docs/figures/search-speed.png" alt="多条独立推进的探索轨迹，表现搜索速度。" width="360"></td>
+  </tr>
+  <tr>
+    <td>明确允许改什么，保留共同的比较条件。</td>
+    <td>独立尝试谁就绪谁推进，不等待整批齐活。</td>
+  </tr>
+  <tr><th>搜索效率</th><th>搜索持续性</th></tr>
+  <tr>
+    <td><img src="docs/figures/search-efficiency.png" alt="证据线索帮助选择值得继续探索的方向。" width="360"></td>
+    <td><img src="docs/figures/search-continuity.png" alt="探索轨迹跨过工作边界，从已有位置接续。" width="360"></td>
+  </tr>
+  <tr>
+    <td>根据反馈决定下一批 token 投入哪里。</td>
+    <td>保留已有发现，下一会话不用从头开始。</td>
+  </tr>
+</table>
+
+以上为模型生成的概念插画，不是实测轨迹或性能结果。[图片来源说明](docs/figures/NOTICE.md)。
+
 ## 一次实验是怎么跑的
 
 1. **先定评分规则，再试方案。** 在上面的例子里，「分数至少 80」是一条关键结果（KR），「评测数据不变」是另一条。每条 KR 在 `OKR.md` 里都有一条检查命令。启动者先试跑检查，再把目标、检查脚本和搜索空间（`search.yaml`）一起锁定。同一版本内，基线和后续候选都用同一把尺子衡量。

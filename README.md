@@ -10,6 +10,33 @@
 
 Instead of prompting Claude after each experiment, you get two background sessions: a **worker** that tries alternatives and an **advisor** that reviews the evidence and recommends what to try next. Open `.rsearch/STATUS.md` at any point to see which targets the project meets and the evidence for each.
 
+## Four aspects of search
+
+The goal is to scale token use continuously and reliably: make attempts comparable, advance independent experiments, use evidence to choose, and carry useful work across sessions.
+
+<table>
+  <tr><th>Search space</th><th>Search speed</th></tr>
+  <tr>
+    <td><img src="docs/figures/search-space.png" alt="Distinct regions and retained exploration traces illustrate search space." width="360"></td>
+    <td><img src="docs/figures/search-speed.png" alt="Independent exploration ribbons illustrate parallel search progress." width="360"></td>
+  </tr>
+  <tr>
+    <td>Define what can change and keep attempts comparable.</td>
+    <td>Let ready experiments advance without waiting for the batch.</td>
+  </tr>
+  <tr><th>Search efficiency</th><th>Search continuity</th></tr>
+  <tr>
+    <td><img src="docs/figures/search-efficiency.png" alt="Evidence markers guide exploration toward directions worth trying." width="360"></td>
+    <td><img src="docs/figures/search-continuity.png" alt="An exploration trace resumes across successive work periods." width="360"></td>
+  </tr>
+  <tr>
+    <td>Use feedback to decide where the next tokens should go.</td>
+    <td>Resume from retained findings rather than restart the search.</td>
+  </tr>
+</table>
+
+Generated concept illustrations, not measured trajectories or performance results. [Image provenance](docs/figures/NOTICE.md).
+
 ## How a run works
 
 1. **Fix the scoring rules before searching.** For the example above, reaching 80 is one key result (KR); keeping the evaluation data unchanged is another. Each gets a check command in `OKR.md`. The launcher tests the checks, then locks them, their scripts and the search space (`search.yaml`) together. Both the baseline and later candidates are judged by the same rules within that version.
