@@ -1,0 +1,1101 @@
+#!/usr/bin/env python3.12
+"""okr-check: the gate of one rsearch project. It runs the locked checks and decides the status. No model.
+Format of the goal: ../template/FORMAT.md. Where the files are: rsearch_lib.py.
+
+  okr-check [DIR]                 run the locked checks, write STATUS.md, print the table and the status
+  okr-check score DIR [COPY] [-v] [--json] [--gate-version N]
+                                  read-only: run the locked checks inside COPY (default DIR). Records nothing
+  okr-check try [DIR] [COPY]      validate the draft, run its checks (inside COPY when given), show what a lock
+                                  would change. Locks nothing
+  okr-check lock [DIR] [--new-cycle] [--force]
+                                  install the draft as the locked version: OKR.md, okr/ and the search
+                                  specification. --force (a person only) allows a change that makes the goal easier
+  okr-check draft [DIR]           print the directory where the next version is edited
+  okr-check accept DIR            acceptance in REVIEW, or by a person after an escalation when every KR is met
+  okr-check escalate DIR REASON   hand the run to a person: the status becomes HUMAN
+  okr-check clock DIR [--alive-until EPOCH]
+                                  the run starts, or goes on after a time in which nothing of it was alive. That
+                                  time does not count for the rules budget and patience. rsearch-run calls this
+  okr-check hook stop|start|fail --dir DIR [--brief FILE]
+                                  Claude Code hooks (JSON on stdin)
+
+Checks run from the locked copy ($OKR_DIR), with DIR as the working directory. The first lock reads the goal
+documents of the project. Later versions are edited in the draft directory. A process with RSEARCH_ROLE=worker
+cannot lock or accept.
+"""
+import fcntl, hashlib, json, os, re, shutil, signal, subprocess, sys, time, unicodedata
+
+from rsearch_lib import control_dir, metadata_dir, document, run_home, gate, load_spec, freeze_spec, spec_text, SpecError
+
+OPS = {">=": lambda a, b: a >= b, "<=": lambda a, b: a <= b, "==": lambda a, b: a == b,
+       ">": lambda a, b: a > b, "<": lambda a, b: a < b}
+KR_HEAD = re.compile(r"^##\s+(KR\d+)\s+(\S.*?)\s*$")
+KR_LIKE = re.compile(r"^#{1,6}\s*KR(?![A-Za-z])", re.I)
+HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*$")
+FIELD = re.compile(r"^((?:>\s*)*(?:[-*+•·‣▪]|[0-9]+[.)、])\s*|(?:>\s*)+)?([^:：]*?)\s*[:：]\s*(.*?)\s*$")
+DIGITS = re.compile(r"^[0-9]+$")
+WORD = re.compile(r"^[A-Za-z][A-Za-z_-]*$")
+TARGET = re.compile(r"^(>=|<=|==|>|<)\s*(-?\d+(?:\.\d+)?)$")
+NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
+DURATION = re.compile(r"^([0-9]+)\s*([mhd])$")
+DRAFT_SCRIPT = re.compile(r"(^|[^A-Za-z0-9_])okr/")
+KR_FIELDS = ("check", "target", "wait", "timeout", "closed")
+RULE_FIELDS = ("stall", "patience", "budget", "review")
+# English headings are native; the Chinese aliases keep goals written before this version working.
+RULE_HEADS = ("rules", "规则", "停止规则")
+ADVICE_CHARS = 6000
+MAX_CHECK_SECONDS = 1500
+LOCK_WAIT_SECONDS = 1700
+
+
+class Bad(Exception):
+    pass
+
+
+def read(path):
+    """The text of a regular file (at most 4 MB). Anything else (a named pipe, a device, no file) gives ''."""
+    try:
+        if not os.path.isfile(path):
+            return ""
+        with open(path, "rb") as f:
+            return f.read(4 << 20).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def offer(path, text):
+    """Write a copy into the working directory. The worker owns that directory, so a failure here changes nothing."""
+    try:
+        write(path, text)
+    except OSError:
+        pass
+
+
+def sha(text):
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def load_state(root):
+    try:
+        st = json.loads(read(os.path.join(run_home(root), "state.json")) or "{}")
+    except ValueError:
+        st = {}
+    return st if isinstance(st, dict) else {}
+
+
+def save_state(root, st):
+    write(os.path.join(run_home(root), "state.json"), json.dumps(st, ensure_ascii=False, indent=1))
+
+
+def event(root, what, detail=""):
+    path = os.path.join(run_home(root), "events.log")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    who = os.environ.get("RSEARCH_ROLE") or "owner"
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("%s\t%s\t%s\tby=%s\n" % (now(), what, detail.replace("\n", " ").replace("\t", " "), who))
+
+
+class Busy(Exception):
+    pass
+
+
+class Locked:
+    def __init__(self, root, wait=None):
+        self.path, self.wait = os.path.join(run_home(root), "lockfile"), wait
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        self.f = open(self.path, "w")
+        end = time.time() + (self.wait or 0)
+        while self.wait is not None:
+            try:
+                fcntl.flock(self.f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                if time.time() > end:
+                    self.f.close()
+                    raise Busy()
+                time.sleep(0.5)
+        fcntl.flock(self.f, fcntl.LOCK_EX)
+
+    def __exit__(self, *a):
+        fcntl.flock(self.f, fcntl.LOCK_UN)
+        self.f.close()
+
+
+def plain(text):
+    """For recognising names only: full-width letters and digits become ASCII, emphasis marks go away."""
+    return re.sub(r"[*_`]", "", unicodedata.normalize("NFKC", text)).strip()
+
+
+def parse(text):
+    """-> {"objective", "krs", "rules"}. Raises Bad with every problem. Nothing is skipped silently."""
+    errors, krs, cur, section, fenced, objective = [], [], None, None, False, []
+    rules = {"stall": 3, "patience": 6 * 3600, "budget": 0, "review": 0}
+    seen_rules = set()
+    text = re.sub("[​‌‍⁠﻿]", "", text)
+    text = re.sub(r"<!--.*?-->", "", text, flags=re.S)
+    if "<!--" in text:
+        errors.append("an HTML comment is not closed")
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("```") or line.startswith("~~~"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        m = KR_HEAD.match(line)
+        if m:
+            cur = {"id": m.group(1), "text": m.group(2), "check": None, "target": None, "wait": None,
+                   "timeout": 120, "closed": None, "seen": set()}
+            krs.append(cur)
+            section = "kr"
+            continue
+        if KR_LIKE.match(plain(line.lstrip("> "))):
+            errors.append("bad KR heading %r: write it as '## KR1 text'" % line)
+            continue
+        h = HEADING.match(line)
+        if h:
+            if len(h.group(1)) <= 2:
+                cur = None
+                name = re.sub(r"[（(].*$", "", plain(h.group(2))).strip(" :：").lower()
+                section = None if len(h.group(1)) == 1 else (
+                    "rules" if name in RULE_HEADS else ("objective" if name in ("objective", "目标") else None))
+            continue
+        if section == "objective" and line:
+            objective.append(line)
+        f = FIELD.match(line)
+        if not f:
+            continue
+        bullet, name, value = f.group(1), plain(f.group(2)).lower(), f.group(3)
+        if not bullet and not WORD.match(name):
+            continue
+        known = RULE_FIELDS if section == "rules" else (KR_FIELDS if section == "kr" else ())
+        if name not in known:
+            if name in KR_FIELDS + RULE_FIELDS:
+                errors.append("field %r is outside its section: %s" % (name, (
+                    "KR fields go under a '## KRn text' heading" if name in KR_FIELDS else "rules go under '## Rules'")))
+            elif known:
+                errors.append("%s: unknown field %r: use %s" % (cur["id"] if cur else "rules", name, ", ".join(known)))
+            continue
+        if section == "rules":
+            if name in seen_rules:
+                errors.append("rule %r is given twice" % name)
+            elif name in ("budget", "patience"):
+                d = DURATION.match(value)
+                if d and int(d.group(1)) > 0:
+                    rules[name] = int(d.group(1)) * {"m": 60, "h": 3600, "d": 86400}[d.group(2)]
+                else:
+                    errors.append("%s %r: write it as 90m, 48h or 3d" % (name, value))
+            elif not DIGITS.match(value):
+                errors.append("%s %r: write a whole number" % (name, value))
+            else:
+                rules[name] = int(value)
+            seen_rules.add(name)
+            continue
+        if name in cur["seen"]:
+            errors.append("%s: field %r is given twice" % (cur["id"], name))
+            continue
+        cur["seen"].add(name)
+        if name == "check":
+            if len(value) >= 2 and value[0] == "`" and value[-1] == "`":
+                value = value[1:-1].strip()
+            if DRAFT_SCRIPT.search(value):
+                errors.append("%s: the check names a path with 'okr/' in it. The scripts of a check are in the locked "
+                              "copy: write \"$OKR_DIR/...\"" % cur["id"])
+            cur["check"] = value
+        elif name == "target":
+            value = value.replace("≥", ">=").replace("≤", "<=").replace("`", "").strip()
+            if TARGET.match(value):
+                cur["target"] = value
+            else:
+                errors.append("%s: target %r: write an operator and a number, for example '>= 80'" % (cur["id"], value))
+        elif name == "timeout":
+            if DIGITS.match(value) and int(value) > 0:
+                cur["timeout"] = int(value)
+            else:
+                errors.append("%s: timeout %r: write seconds as a whole number" % (cur["id"], value))
+        elif value:
+            cur[name] = value
+        else:
+            errors.append("%s: %s needs a reason" % (cur["id"], name))
+    if fenced:
+        errors.append("a code fence is not closed: everything after it was skipped")
+    ids = [k["id"] for k in krs]
+    for i in sorted(set(ids)):
+        if ids.count(i) > 1:
+            errors.append("%s appears %d times" % (i, ids.count(i)))
+    for k in krs:
+        if not k["check"]:
+            errors.append("%s: no check command" % k["id"])
+        del k["seen"]
+    if not krs:
+        errors.append("no KR found: each KR starts with a line like '## KR1 text'")
+    if not rules["budget"]:
+        errors.append("rule 'budget' is missing: say how long this cycle may run, for example '- budget: 48h'")
+    if not 1 <= rules["stall"] <= 8:
+        errors.append("stall %d: use 1 to 8 (Claude Code ends a turn after 8 blocked stops in a row)" % rules["stall"])
+    total = sum(k["timeout"] for k in krs if not k["closed"])
+    if total > MAX_CHECK_SECONDS:
+        errors.append("the timeouts add up to %d seconds: the limit for one round of checks is %d" % (total, MAX_CHECK_SECONDS))
+    if errors:
+        raise Bad("\n".join(errors))
+    return {"objective": " ".join(objective)[:400], "krs": krs, "rules": rules}
+
+
+RUNNING = []
+
+
+def on_term(signum, frame):
+    """okr-check is told to end: the check command that is running ends with it."""
+    for p in RUNNING:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            pass
+    os._exit(128 + signum)
+
+
+def run_check(kr, cwd, okr_dir):
+    """-> (value, met, evidence text). A target KR needs exit code 0 and a number alone on the last stdout line."""
+    env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", OKR_DIR=okr_dir, RSEARCH_DIR=cwd)
+    try:
+        p = subprocess.Popen(["bash", "-c", kr["check"]], cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+        RUNNING.append(p)
+        try:
+            out, err = p.communicate(timeout=kr["timeout"])
+            code = p.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            out, err = p.communicate()
+            code = 124
+        finally:
+            RUNNING.remove(p)
+    except OSError as e:
+        out, err, code = b"", str(e).encode(), 127
+    out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+    lines = [x.strip() for x in out.splitlines() if x.strip()]
+    last = lines[-1] if lines else ""
+    if code == 124:
+        value, met = "timeout", False
+    elif kr["target"]:
+        op, num = TARGET.match(kr["target"]).groups()
+        if code != 0:
+            value, met = "exit %d" % code, False
+        elif not NUMBER.match(last):
+            value, met = "no number", False
+        else:
+            value, met = last, OPS[op](float(last), float(num))
+    else:
+        value, met = ("pass" if code == 0 else "exit %d" % code), code == 0
+    ev = "%s  %s\ncheck: %s\nexit code: %d\nvalue: %s  target: %s  met: %s\n--- stdout (tail) ---\n%s\n--- stderr (tail) ---\n%s\n" % (
+        now(), kr["id"], kr["check"], code, value, kr["target"] or "exit code 0", met, out[-4000:], err[-2000:])
+    return value, met, ev
+
+
+def history(root):
+    rows = []
+    for line in read(os.path.join(run_home(root), "history.tsv")).splitlines():
+        p = line.split("\t")
+        if len(p) == 7 and p[0].isdigit():
+            rows.append(p)
+    return rows
+
+
+def better(kr, value, best):
+    """Is this value of a numeric KR closer to its target than the best one seen so far?"""
+    if not kr["target"] or not NUMBER.match(str(value)):
+        return False
+    if best is None:
+        return True
+    op, num = TARGET.match(kr["target"]).groups()
+    x, b, t = float(value), float(best), float(num)
+    return x > b if op in (">=", ">") else (x < b if op in ("<=", "<") else abs(x - t) < abs(b - t))
+
+
+def measure(root, kind):
+    """Run the locked checks (the draft when nothing is locked) and record them. Never raises Bad."""
+    rh = run_home(root)
+    gdir, version = gate(root)
+    st = load_state(root)
+    number = int(st.get("number", 0)) + 1
+    st["number"] = number
+    if os.environ.get("RSEARCH_RUN") or os.environ.get("RSEARCH_ROLE"):
+        st["alive_at"] = time.time()        # a process of the run made this check: the run is alive (see clock)
+    src = os.path.join(gdir, "OKR.md") if gdir else document(root, "OKR.md")
+    okr_dir = os.path.join(gdir, "okr") if gdir else document(root, "okr")
+    facts = {"number": number, "kind": kind, "version": version, "gate": gdir, "rows": [], "error": "", "note": "",
+             "stops": 0, "objective": "", "rules": {"stall": 3, "patience": 0, "budget": 0, "review": 0},
+             "advice": read(document(root, "ADVISOR.md")), "hist": history(root)}
+    if gdir and read(document(root, "OKR.md")) != read(src):
+        offer(document(root, "OKR.md"), read(src))
+        event(root, "restored", "OKR.md in the working directory was not the locked version; it was written again")
+    try:
+        if not os.path.isfile(src):
+            raise Bad("no OKR.md in %s" % root)
+        spec = parse(read(src))
+    except Bad as e:
+        facts["error"] = str(e)
+        return facts, st
+    facts["rules"], facts["objective"] = spec["rules"], spec["objective"]
+    lines, best, met_ever, progress = [], st.setdefault("best", {}), st.setdefault("met_ever", []), []
+    for kr in spec["krs"]:
+        if kr["closed"]:
+            value, met, ev = "closed", True, "%s  %s\nclosed: %s\n" % (now(), kr["id"], kr["closed"])
+        else:
+            value, met, ev = run_check(kr, root, okr_dir)
+        own = not kr["wait"] and not kr["closed"]
+        prev = [h for h in facts["hist"] if h[3] == kr["id"]]
+        offer(os.path.join(root, ".rsearch", "evidence", kr["id"] + ".txt"), ev)
+        if not prev or prev[-1][4] != value:
+            write(os.path.join(rh, "evidence", "%s.%d.txt" % (kr["id"], number)), ev)
+        if own and met and kr["id"] not in met_ever:
+            met_ever.append(kr["id"])
+            progress.append("%s met" % kr["id"])
+        if own and better(kr, value, best.get(kr["id"])):
+            if kr["id"] in best:
+                progress.append("%s %s → %s" % (kr["id"], best[kr["id"]], value))
+            best[kr["id"]] = value
+        facts["rows"].append(dict(kr, value=value, met=met, own=own))
+        lines.append("\t".join([str(number), now(), kind, kr["id"], value, "1" if met else "0", "1" if own else "0"]))
+    os.makedirs(rh, exist_ok=True)
+    with open(os.path.join(rh, "history.tsv"), "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    if sha(facts["advice"]) != st.get("advice_sha"):
+        if "advice_sha" in st:
+            progress.append("new advice")
+        st["advice_sha"] = sha(facts["advice"])
+    if progress or "progress" not in st:
+        st["progress"] = {"number": number, "at": time.time(), "when": now(), "what": "; ".join(progress)}
+    st.setdefault("cycle_start", time.time())
+    return facts, st
+
+
+def decide(facts, st):
+    """Set facts["status"] and facts["note"] from the measured rows and the stored state. Runs nothing."""
+    if facts["error"]:
+        facts["status"], facts["note"] = "HUMAN", "OKR.md is unusable"
+        return
+    rows, rules = facts["rows"], facts["rules"]
+    own_open = [r for r in rows if r["own"] and not r["met"]]
+    ext_open = [r for r in rows if r["wait"] and not r["closed"] and not r["met"]]
+    rounds, note = int(st.get("rounds", 0)), ""
+    if own_open:
+        status = "WORKING"
+        since = st["progress"]
+        stops = len({h[0] for h in facts["hist"] if h[2] == "stop" and int(h[0]) > since["number"]})
+        facts["stops"] = stops = stops + (1 if facts["kind"] == "stop" else 0)
+        quiet = time.time() - since["at"]
+        if stops >= rules["stall"]:
+            status, note = "STALLED", "%d consecutive stop attempts without progress" % stops
+        elif rules["patience"] and quiet > rules["patience"]:
+            status, note = "STALLED", "no progress for %.1f hours" % (quiet / 3600)
+    elif ext_open:
+        status, note = "WAITING", "; ".join("%s: %s" % (r["id"], r["wait"]) for r in ext_open)
+        quiet = time.time() - st["progress"]["at"]
+        if rules["patience"] and quiet > rules["patience"]:
+            status, note = "STALLED", "waited %.1f hours and the external result did not arrive: %s" % (quiet / 3600, note)
+    elif rules["review"] > 0 and not st.get("accepted"):
+        status, note = "REVIEW", "all KRs met, waiting for the strong model to accept (%d extra rounds so far, at most %d)" % (rounds, rules["review"])
+    else:
+        status = "DONE"
+    if status != "DONE" and st.get("escalated"):
+        status, note = "HUMAN", "handed to a person: %s" % st["escalated"]
+    if status != "DONE" and time.time() - float(st["cycle_start"]) > rules["budget"]:
+        status, note = "HUMAN", "this cycle's time budget is exhausted"
+    facts["status"], facts["note"] = status, " ".join(str(note).split())        # one line: the status line is parsed
+
+
+def rules_line(rules):
+    return "rules: stall %d · patience %.1f hours · budget %.1f hours · review %s" % (
+        rules["stall"], rules["patience"] / 3600, rules["budget"] / 3600,
+        "%d rounds" % rules["review"] if rules["review"] else "0 (no acceptance)")
+
+
+def cell(s):
+    return str(s).replace("|", "\\|").replace("\n", " ")
+
+
+def table(rows, where=".rsearch/evidence/"):
+    lines = ["| KR | Key result | Current | Target | Met | Evidence |", "|---|---|---|---|---|---|"]
+    for r in rows:
+        state = ("closed: " + r["closed"]) if r["closed"] else (
+            "yes" if r["met"] else ("waiting: " + r["wait"] if r["wait"] else "no"))
+        lines.append("| %s | %s | %s | %s | %s | %s |" % (
+            r["id"], cell(r["text"]), cell(r["value"]), cell(r["target"] or "command exit code 0"), cell(state),
+            (where + r["id"] + ".txt") if where else "-"))
+    return "\n".join(lines)
+
+
+def render(root, facts, st):
+    number, status, note = facts["number"], facts["status"], facts["note"]
+    if facts["error"]:
+        facts["table"] = "check #%d · %s · status HUMAN (OKR.md is unusable)\n\n%s" % (number, now(), facts["error"])
+        offer(document(root, "STATUS.md"), "# STATUS\n\nGenerated by okr-check. Do not edit by hand.\n\n%s\n" % facts["table"])
+    else:
+        rows, rules = facts["rows"], facts["rules"]
+        head = "check #%d · %s · met %d/%d · status %s%s" % (
+            number, now(), sum(1 for r in rows if r["met"]), len(rows), status, " (%s)" % note if note else "")
+        since = st["progress"]
+        tail = ["latest progress: check #%d (%s)%s" % (
+            since["number"], str(since.get("when") or "")[5:16] or time.strftime("%m-%d %H:%M", time.localtime(since["at"])),
+            ": " + since["what"] if since.get("what") else "")]
+        idle = st.get("idle")
+        if idle:
+            tail.append("The working session is waiting on background tasks (%s); waited %d minutes." % (", ".join(idle["tasks"])[:200], (time.time() - idle["since"]) / 60))
+        left = rules["budget"] - (time.time() - float(st["cycle_start"]))
+        tail.append("Time budget: %.1f hours left." % max(0.0, left / 3600))
+        tail.append(rules_line(rules))
+        if rules["review"]:
+            tail.append("Acceptance: %d extra rounds, at most %d. %s" % (
+                int(st.get("rounds", 0)), rules["review"], "accepted." if st.get("accepted") else ""))
+        if facts["gate"]:
+            tail.append("Locked version: %s (version %d). The OKR.md in the working directory is its copy." % (facts["gate"], facts["version"]))
+        else:
+            tail.append("Not locked: the OKR.md in the working directory is in use and anyone can edit it. Run `okr-check lock`.")
+        evidence_dir = os.path.relpath(os.path.join(control_dir(root), "evidence"), metadata_dir(root)) + "/"
+        facts["table"] = head + "\n\n" + table(rows, evidence_dir)
+        offer(document(root, "STATUS.md"), "# STATUS\n\nGenerated by okr-check. Do not edit by hand.\n\n%s\n\nObjective: %s\n\n%s\n" % (
+            facts["table"], facts["objective"], "\n".join(tail)))
+    if status != st.get("last_status"):
+        event(root, "status", "#%d %s -> %s %s" % (number, st.get("last_status") or "-", status, note))
+        st["last_status"] = status
+
+
+def check(root, kind="manual"):
+    facts, st = measure(root, kind)
+    decide(facts, st)
+    render(root, facts, st)
+    return facts, st
+
+
+def advice_text(root, advice):
+    return "ADVISOR.md (written by the stronger model that supervises this run, file %s) now says:\n\n%s" % (
+        document(root, "ADVISOR.md"), advice[:ADVICE_CHARS])
+
+
+def review_handoff(root, st):
+    """A formal check has recorded REVIEW at the locked version, so the working session's Stop needs no new round
+    of checks: the advisor accepts or rejects from here. Only cheap facts: the recorded phase, the locked goal and
+    the budget. Anything doubtful gives False, which means the usual full check."""
+    if os.environ.get("RSEARCH_ROLE") != "worker" or st.get("last_status") != "REVIEW":
+        return False
+    if st.get("accepted") or st.get("escalated") or "error_blocks" in st:
+        return False
+    gdir = gate(root)[0]
+    if not gdir:
+        return False
+    try:
+        rules = parse(read(os.path.join(gdir, "OKR.md")))["rules"]
+    except Bad:
+        return False
+    if rules["review"] <= 0:
+        return False
+    try:
+        return time.time() - float(st["cycle_start"]) <= rules["budget"]
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def hook_stop(root, data):
+    """Exit 2 keeps the session working and sends stderr to the model. Exit 0 lets it stop."""
+    with Locked(root, float(os.environ.get("RSEARCH_LOCK_WAIT", LOCK_WAIT_SECONDS))):
+        listed = lambda key: data.get(key) if isinstance(data.get(key), list) else []
+        tasks = [t for t in listed("background_tasks") if isinstance(t, dict)
+                 and not re.search(r"complet|fail|kill|stop|done|cancel", str(t.get("status", "")), re.I)]
+        waiting = ["%s %s" % (t.get("type", "task"), str(t.get("name") or t.get("command") or t.get("description") or "")[:60])
+                   for t in tasks] + ["scheduled wakeup" for _ in listed("session_crons")]
+        before = load_state(root)
+        since = (before.get("idle") or {}).get("since")
+        weak = bool(waiting) and all(t.get("type") in ("shell", "monitor") for t in tasks)
+        stale = bool(weak and since and time.time() - since > float(os.environ.get("RSEARCH_IDLE_SHELL", "2700"))
+                     and (before.get("progress") or {}).get("at", 0) < since)
+        if review_handoff(root, before):
+            # No new check: use the usual idle and new-advice handling below without rendering fresh results.
+            facts, st = None, before
+            st["alive_at"] = time.time()
+        else:
+            facts, st = check(root, "stop" if stale or not waiting else "idle")
+        if stale:
+            waiting = []
+        if facts is not None and not facts["gate"] and not facts["error"]:
+            facts["error"] = "nothing is locked for %s. Run okr-check lock first" % root
+            decide(facts, st)
+            render(root, facts, st)
+        if waiting:
+            st["idle"] = {"since": (st.get("idle") or {}).get("since") or time.time(), "tasks": waiting}
+        elif not stale:
+            st.pop("idle", None)
+        st.pop("api_error_at", None)
+        if facts is None:
+            status, advice = "REVIEW", read(document(root, "ADVISOR.md"))
+        else:
+            status, advice = facts["status"], facts["advice"]
+        fresh = bool(advice.strip()) and st.get("advice_shown") != sha(advice)
+        msg, block = [], False
+        if facts is not None and facts["error"]:
+            st["error_blocks"] = int(st.get("error_blocks", 0)) + 1
+            if st["error_blocks"] <= 3:
+                block = True
+                msg.append("okr-check: the goal file cannot be used, so nothing can be verified:\n%s\n"
+                           "You cannot repair it yourself. Write this into JOURNAL.md under '## Blockers'." % facts["error"])
+        else:
+            st.pop("error_blocks", None)
+            if status == "WORKING" and not waiting:
+                own_open = [r["id"] for r in facts["rows"] if r["own"] and not r["met"]]
+                block = True
+                msg.append("okr-check: WORKING. You cannot stop yet.\n\n%s\n\nNot met: %s. The raw output of each check is "
+                           "in .rsearch/evidence/<KR>.txt. Only real results move these numbers." % (
+                               facts["table"], ", ".join(own_open)))
+                if stale:
+                    msg.append("You have waited %d minutes for a background shell task or a timer, and no KR moved. "
+                               "That is not a reason to wait any more. If the task still produces something, say in "
+                               "JOURNAL.md what and when. If not, stop it and go on." % ((time.time() - since) / 60))
+            elif status == "STALLED" and st.get("stall_noted") != st["progress"]["number"]:
+                st["stall_noted"] = st["progress"]["number"]
+                block = True
+                msg.append("okr-check: STALLED (%s).\n\n%s\n\nWrite the blocker and what you need into JOURNAL.md under "
+                           "'## Blockers'. The stronger model will be asked for direction. Then you can stop." % (
+                               facts["note"], facts["table"]))
+            if not block and fresh and status not in ("HUMAN", "DONE"):
+                block = True
+                msg.append("okr-check: %s. New advice arrived. Read it now. Act on it, or note in JOURNAL.md under "
+                           "'## Decisions' why not. Then you can stop or go on waiting." % status)
+            if block and fresh:
+                msg.append(advice_text(root, advice))
+                st["advice_shown"] = sha(advice)
+        if facts is not None:
+            render(root, facts, st)
+        save_state(root, st)
+    if block:
+        sys.stderr.write("\n\n".join(msg) + "\n")
+        return 2
+    return 0
+
+
+def guarded_stop(root, data):
+    """A crash in the check must not let the session stop silently. It also must not block forever."""
+    marker = os.path.join(run_home(root), "hook-crashes")
+    try:
+        code = hook_stop(root, data)
+        if read(marker).strip() not in ("", "0"):
+            write(marker, "0")
+        return code
+    except Busy:
+        sys.stderr.write("okr-check: another check of this run is still going, so this stop was not verified. "
+                         "Wait a minute and stop again.\n")
+        return 2
+    except Exception as e:
+        try:
+            n = int(read(marker).strip() or 0) + 1
+            write(marker, str(n))
+        except (OSError, ValueError):
+            n = 1
+        if n > 3:
+            try:
+                event(root, "gave-up", "the Stop hook crashed %d times in a row and let the session stop: %s" % (n, e))
+            except OSError:
+                pass
+            return 0
+        sys.stderr.write("okr-check crashed (%s: %s), so the run cannot be verified. "
+                         "Write this into JOURNAL.md under '## Blockers'.\n" % (type(e).__name__, e))
+        return 2
+
+
+def hook_start(root, brief):
+    parts = []
+    try:
+        spec = load_spec(gate(root)[0] or metadata_dir(root))
+        if spec:
+            parts.append("The locked search specification:\n%s" % json.dumps(spec, ensure_ascii=False)[:2000])
+    except SpecError as exc:
+        parts.append("The search specification cannot be read: %s" % exc)
+    lessons = read(os.path.join(control_dir(root), "LESSONS.md"))
+    if lessons:
+        parts.append("Reusable lessons for this project:\n" + lessons[:900])
+    brief_text = read(brief).strip() if brief else ""
+    if brief_text:
+        parts.append("Your brief for this session (file %s):\n\n%s" % (brief, brief_text[:3500]))
+    for name, limit in (("STATUS.md", 1200), ("ADVISOR.md", 1000), ("JOURNAL.md", 600)):
+        path = document(root, name)
+        text = read(path).strip()
+        if text:
+            parts.append("%s currently says:\n\n%s" % (path, text[:limit]))
+    if parts:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart",
+                                                 "additionalContext": "\n\n---\n\n".join(parts)[:9500]}}, ensure_ascii=False))
+    return 0
+
+
+def hook_fail(root, data):
+    with Locked(root):
+        st = load_state(root)
+        st["advisor_error_at" if os.environ.get("RSEARCH_ROLE") == "advisor" else "api_error_at"] = time.time()
+        save_state(root, st)
+        event(root, "api-error", str(data.get("error_type") or data.get("error") or "")[:80])
+    return 0
+
+
+def clock(root, alive_until=None):
+    """The run starts, or goes on, now. No session of it was alive since its last sign of life: the clocks of
+    budget, patience and idle waiting did not run in that time, so their start times move forward by its length.
+    A sign of life is a check that a process of the run made (measure() records it), an earlier call of this
+    command, or alive_until: the caller saw the run alive until then (a transcript of a session grew).
+    A run that was never alive starts its clocks now."""
+    if os.environ.get("RSEARCH_ROLE"):
+        sys.stderr.write("okr-check: a session of the run cannot move the clocks of its goal.\n")
+        sys.exit(4)
+
+    def stamp(x):
+        try:
+            return float(x) if 0 < float(x) < float("inf") else None
+        except (TypeError, ValueError):
+            return None
+    with Locked(root, 60):
+        st = load_state(root)
+        started = stamp(st.get("cycle_start"))
+        if started is None:
+            sys.exit("okr-check: nothing is locked for %s." % root)
+        at = time.time()
+        signs = [x for x in (stamp(st.get("alive_at")), stamp(st.get("clock_at")), stamp(alive_until)) if x]
+        dead_from = min(at, max(signs)) if signs else started
+
+        def later(x):
+            return x + max(0.0, at - max(dead_from, x))
+        st["cycle_start"] = later(started)
+        for holder, key in ((st.get("progress"), "at"), (st.get("idle"), "since")):
+            if isinstance(holder, dict) and stamp(holder.get(key)):
+                holder[key] = later(stamp(holder[key]))
+        st["clock_at"] = at
+        save_state(root, st)
+        gap = st["cycle_start"] - started
+        if gap >= 60:
+            event(root, "clock", "nothing ran for %.1f h; that time does not count for budget and patience" % (gap / 3600))
+    print("okr-check: the clocks go on. %.1f h in which nothing ran do not count." % (gap / 3600))
+    return 0
+
+
+def not_worker(action):
+    if os.environ.get("RSEARCH_ROLE") == "worker":
+        sys.stderr.write("okr-check: the working session cannot %s. Only the owner or the advisor can.\n" % action)
+        sys.exit(4)
+
+
+def loosened(a, b):
+    """Does target b accept a value that target a refuses?"""
+    if a == b or not a:
+        return False
+    if not b:
+        return True
+    (op1, n1), (op2, n2) = TARGET.match(a).groups(), TARGET.match(b).groups()
+    x, y = float(n1), float(n2)
+    for low, strict in ((">=", ">"), ("<=", "<")):
+        if op1 in (low, strict) and op2 in (low, strict):
+            further = y < x if low == ">=" else y > x
+            return further or (x == y and op1 == strict and op2 == low)
+    return True
+
+
+def files(path):
+    found = {}
+    for dp, dn, fs in os.walk(path):
+        dn[:] = sorted(d for d in dn if d != "__pycache__")
+        for f in sorted(fs):
+            if not f.endswith(".pyc"):
+                p = os.path.join(dp, f)
+                with open(p, "rb") as fh:
+                    found[os.path.relpath(p, path)] = hashlib.sha256(fh.read()).hexdigest()
+    return found
+
+
+def source(root):
+    """The project metadata before its first lock; the editable draft afterwards."""
+    gdir, version = gate(root)
+    draft = os.path.join(run_home(root), "draft")
+    if gdir and not os.path.isdir(draft):
+        shutil.copytree(gdir, draft)
+    return (draft if gdir else metadata_dir(root)), gdir, version
+
+
+def compare(root):
+    """-> (spec of the draft, changes, loosening). Raises Bad when the draft cannot be used."""
+    src, gdir, version = source(root)
+    if not os.path.isfile(os.path.join(src, "OKR.md")):
+        raise Bad("no OKR.md in %s" % src)
+    spec = parse(read(os.path.join(src, "OKR.md")))
+    changes, bad = [], []
+    try:
+        draft_search = load_spec(src, [kr["id"] for kr in spec["krs"]])     # try and lock judge it in the same way
+        if gdir and draft_search != load_spec(gdir):
+            changes.append("the search specification changed")
+    except SpecError as exc:
+        raise Bad(str(exc)) from None
+    if gdir:
+        try:
+            old = parse(read(os.path.join(gdir, "OKR.md")))
+        except Bad:
+            old = {"krs": [], "rules": spec["rules"]}
+        o, n = {k["id"]: k for k in old["krs"]}, {k["id"]: k for k in spec["krs"]}
+        for i, a in o.items():
+            b = n.get(i)
+            if not b:
+                bad.append("%s was removed. To end a KR, keep it and add '- closed: <reason and evidence>'" % i)
+                continue
+            if a["check"] != b["check"]:
+                changes.append("%s check changed: %s" % (i, b["check"]))
+            if a["target"] != b["target"]:
+                loose = loosened(a["target"], b["target"])
+                (bad if loose else changes).append("%s target %s -> %s%s" % (
+                    i, a["target"] or "exit code 0", b["target"] or "exit code 0", " (looser)" if loose else ""))
+            if b["wait"] and not a["wait"]:
+                bad.append("%s became a wait KR (the worker no longer has to move it)" % i)
+            elif a["wait"] != b["wait"]:
+                changes.append("%s wait: %s -> %s" % (i, a["wait"], b["wait"] or "none, the worker has to move it now"))
+            if b["closed"] and not a["closed"]:
+                changes.append("%s closed: %s" % (i, b["closed"]))
+            elif a["closed"] != b["closed"]:
+                changes.append("%s closed: %s -> %s" % (i, a["closed"], b["closed"] or "open again"))
+            for k in ("text", "timeout"):
+                if a[k] != b[k]:
+                    changes.append("%s %s: %s -> %s" % (i, k, a[k], b[k]))
+        changes += ["%s added: %s" % (i, n[i]["text"]) for i in n if i not in o]
+        for r in RULE_FIELDS:
+            x, y = old["rules"][r], spec["rules"][r]
+            if x != y:
+                weaker = r == "review" or y > x
+                (bad if weaker else changes).append("rule %s %s -> %s%s" % (
+                    r, x, y, " (a limit that only a person changes)" if weaker else ""))
+        fo, fn = files(os.path.join(gdir, "okr")), files(os.path.join(src, "okr"))
+        changes += ["okr/%s %s" % (f, "added" if f not in fo else "changed") for f in sorted(fn) if fo.get(f) != fn[f]]
+        changes += ["okr/%s removed" % f for f in sorted(fo) if f not in fn]
+        if not changes and not bad and read(os.path.join(src, "OKR.md")) != read(os.path.join(gdir, "OKR.md")):
+            changes.append("the text of OKR.md changed")
+    return spec, changes, bad
+
+
+def trial(root, copy=None):
+    """Run the draft checks without locking a new gate."""
+    src = source(root)[0]
+    spec, changes, bad = compare(root)
+    rows = []
+    for kr in spec["krs"]:
+        value, met = ("closed", True) if kr["closed"] else run_check(kr, copy or root, os.path.join(src, "okr"))[:2]
+        rows.append(dict(kr, value=value, met=met))
+    return rows, changes, bad
+
+
+def lock(root, new_cycle=False, force=False):
+    not_worker("lock the OKR")
+    if force and os.environ.get("RSEARCH_ROLE"):
+        sys.exit("okr-check: only a person can force a lock. Nothing was locked.")
+    with Locked(root):
+        src, gdir, version = source(root)
+        try:
+            spec, changes, bad = compare(root)
+        except Bad as e:
+            sys.exit("okr-check: the draft in %s has problems. Nothing was locked.\n%s" % (src, e))
+        st = load_state(root)
+        reviewing = False
+        if gdir:
+            if not changes and not bad and not new_cycle:
+                print("okr-check: nothing changed since version %d. Edit the draft in %s" % (version, src))
+                return 0
+            if bad and not force:
+                sys.exit("okr-check: this would make the goal easier. Nothing was locked.\n- %s" % "\n- ".join(bad))
+            facts, st = check(root, "manual")
+            save_state(root, st)
+            if facts["status"] == "HUMAN" and os.environ.get("RSEARCH_ROLE"):
+                sys.exit("okr-check: the run is waiting for a person. Only a person can change the OKR now. Nothing was locked.")
+            if new_cycle and facts["status"] != "DONE" and os.environ.get("RSEARCH_ROLE"):
+                sys.exit("okr-check: a new cycle starts after this one is DONE. The status is %s. Nothing was locked." % facts["status"])
+            if facts["status"] == "DONE" and not new_cycle and os.environ.get("RSEARCH_ROLE"):
+                sys.exit("okr-check: this cycle is DONE. More work is a new cycle: lock with --new-cycle. Nothing was locked.")
+            reviewing = facts["status"] == "REVIEW"
+            was_open = {r["id"] for r in facts["rows"] if not r["met"]}
+            if reviewing and int(st.get("rounds", 0)) >= facts["rules"]["review"] and not force:
+                st["escalated"] = "acceptance rounds exhausted (%d rounds) and the strong model still objects" % int(st.get("rounds", 0))
+                decide(facts, st)
+                render(root, facts, st)
+                save_state(root, st)
+                sys.exit("okr-check: the review rounds are used up (%d). Nothing was locked. The draft is kept. The "
+                         "status is now HUMAN: write what is still wrong into ADVISOR.md for the person who decides. "
+                         "That person runs 'okr-check try' to see the draft, then 'okr-check accept' or 'okr-check lock'."
+                         % st.get("rounds", 0))
+        rh = run_home(root)
+        n = version + 1
+        while os.path.exists(os.path.join(rh, "gates", str(n))):
+            n += 1
+        new = os.path.join(rh, "gates", str(n))
+        os.makedirs(new)
+        shutil.copyfile(os.path.join(src, "OKR.md"), os.path.join(new, "OKR.md"))
+        if os.path.isdir(os.path.join(src, "okr")):
+            shutil.copytree(os.path.join(src, "okr"), os.path.join(new, "okr"),
+                            ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+        else:
+            os.makedirs(os.path.join(new, "okr"))
+        try:
+            frozen_search = freeze_spec(src, new, [k["id"] for k in spec["krs"]])
+        except (SpecError, OSError) as exc:
+            write(os.path.join(new, "NOT-USED"), "the search specification was refused\n")
+            sys.exit("okr-check: the search specification cannot be locked. Nothing was locked.\n%s" % exc)
+        if gdir and not force:
+            flipped = sorted(k["id"] for k in spec["krs"] if k["id"] in was_open and not k["closed"]
+                             and run_check(k, root, os.path.join(new, "okr"))[1])
+            if flipped:
+                write(os.path.join(new, "NOT-USED"), "refused: %s would be met at once\n" % ", ".join(flipped))
+                sys.exit("okr-check: with this draft, %s would be met at once, with no new work. That makes the goal "
+                         "easier. Nothing was locked." % ", ".join(flipped))
+        write(os.path.join(rh, "dir"), os.path.realpath(root) + "\n")
+        write(os.path.join(rh, "current"), str(n))
+        write(document(root, "OKR.md"), read(os.path.join(new, "OKR.md")))
+        if frozen_search is not None:
+            as_json = os.path.isfile(document(root, "search.json"))
+            try:
+                same = load_spec(metadata_dir(root)) == frozen_search
+            except SpecError:
+                same = False
+            if not same:                                # the project's copy follows the locked version
+                offer(document(root, "search.json" if as_json else "search.yaml"), spec_text(frozen_search, as_json))
+        draft = source(root)[0]
+        st["progress"] = {"number": int(st.get("number", 0)), "at": time.time(), "when": now(), "what": "locked version %d" % n}
+        st.pop("stall_noted", None)
+        st.pop("error_blocks", None)
+        st.pop("accepted", None)
+        st.pop("escalated", None)
+        if new_cycle or not gdir:
+            st["cycle"] = int(st.get("cycle", 0)) + 1
+            st["cycle_start"] = time.time()
+            st["rounds"] = 0
+        save_state(root, st)
+        facts, st = check(root, "manual")
+        open_now = [r["id"] for r in facts["rows"] if r["own"] and not r["met"]]
+        if reviewing and open_now and not new_cycle:
+            st["rounds"] = int(st.get("rounds", 0)) + 1
+            render(root, facts, st)
+        save_state(root, st)
+        event(root, "lock", "v%d cycle %d%s%s: %s" % (
+            n, st.get("cycle", 1), " FORCED" if bad else "",
+            " review round %d" % st["rounds"] if reviewing and open_now and not new_cycle else "",
+            "; ".join(changes + bad) or "first version"))
+    print("okr-check: locked version %d (cycle %d) in %s" % (n, st.get("cycle", 1), new))
+    for c in changes + bad:
+        print("  - " + c)
+    added = [c.split(" ")[0] for c in changes if " added: " in c]
+    already = [r["id"] for r in facts["rows"] if r["own"] and r["met"] and (not gdir or new_cycle or r["id"] in added)]
+    if already:
+        print("okr-check: note: %s already met before any work. That is right for a guard, and a sign of a weak "
+              "check for a goal." % ", ".join(already))
+    if facts["rows"] and not any(r["own"] for r in facts["rows"]):
+        print("okr-check: note: no KR is left that the worker can move.")
+    if not gdir:
+        print("okr-check: from now on, edit the goal in %s, then lock again." % draft)
+    print(facts["table"])
+    print(rules_line(facts["rules"]))
+    print("STATUS: %s%s" % (facts["status"], " (%s)" % facts["note"] if facts["note"] else ""))
+    return 0
+
+
+def accept(root):
+    not_worker("accept the result")
+    with Locked(root):
+        facts, st = check(root, "manual")
+        if not facts["gate"]:
+            save_state(root, st)
+            sys.exit("okr-check: nothing is locked for %s. Lock first, then accept." % root)
+        person = not os.environ.get("RSEARCH_ROLE")
+        handed = person and facts["status"] == "HUMAN" and st.get("escalated") and not facts["error"] \
+            and all(r["met"] for r in facts["rows"])
+        if facts["status"] != "REVIEW" and not handed:
+            save_state(root, st)
+            sys.exit("okr-check: acceptance is only possible while the status is REVIEW. It is %s%s." % (
+                facts["status"], " (%s)" % facts["note"] if facts["note"] else ""))
+        st["accepted"] = {"check": facts["number"], "at": now(), "version": facts["version"]}
+        st.pop("escalated", None)
+        event(root, "accept", "at check #%d, version %d" % (facts["number"], facts["version"]))
+        decide(facts, st)
+        render(root, facts, st)
+        save_state(root, st)
+    print(facts["table"])
+    print("okr-check: accepted at check #%d. Status is now %s." % (facts["number"], facts["status"]))
+    return 0
+
+
+def escalate(root, reason):
+    not_worker("hand the run to a person")
+    with Locked(root):
+        facts, st = check(root, "manual")
+        if facts["status"] == "DONE":
+            save_state(root, st)
+            sys.exit("okr-check: the run is DONE. Nothing to hand over.")
+        reason = " ".join(reason.split())
+        st["escalated"] = reason[:200]
+        event(root, "escalate", reason[:200])
+        decide(facts, st)
+        render(root, facts, st)
+        save_state(root, st)
+    print("okr-check: handed to a person. Status is now %s (%s)." % (facts["status"], facts["note"]))
+    return 0
+
+
+def main():
+    a = sys.argv[1:]
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(signum, on_term)
+
+    def opt(name, default=None):
+        if name in a:
+            i = a.index(name)
+            if i + 1 >= len(a):
+                sys.exit("okr-check: %s needs a value" % name)
+            value = a[i + 1]
+            del a[i:i + 2]
+            return value
+        return default
+
+    def flag(name):
+        if name in a:
+            a.remove(name)
+            return True
+        return False
+
+    def one_dir(usage, first=1):
+        if len(a) > first + 1 or any(x.startswith("-") for x in a[first:]):
+            sys.exit("okr-check: usage: okr-check " + usage)
+        root = os.path.abspath(a[first] if len(a) > first else ".")
+        if not os.path.isdir(root):
+            sys.exit("okr-check: %s is not a directory" % root)
+        return root
+
+    if a and a[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd = a[0] if a else ""
+    if cmd == "hook":
+        root, brief = opt("--dir") or os.environ.get("RSEARCH_DIR"), opt("--brief")
+        which = a[1] if len(a) > 1 else ""
+        if which not in ("stop", "start", "fail") or not root:
+            sys.stderr.write("okr-check: usage: okr-check hook stop|start|fail --dir DIR [--brief FILE]\n")
+            return 1
+        try:
+            data = json.load(sys.stdin)
+        except ValueError:
+            data = {}
+        root = os.path.abspath(root)
+        if not isinstance(data, dict):
+            data = {}
+        if data.get("agent_id"):
+            return 0
+        return guarded_stop(root, data) if which == "stop" else (
+            hook_start(root, brief) if which == "start" else hook_fail(root, data))
+    if cmd == "lock":
+        new_cycle, force = flag("--new-cycle"), flag("--force")
+        return lock(one_dir("lock [DIR] [--new-cycle]"), new_cycle, force)
+    if cmd == "accept":
+        if len(a) != 2:
+            sys.exit("okr-check: usage: okr-check accept DIR")
+        return accept(one_dir("accept DIR"))
+    if cmd == "escalate":
+        if len(a) < 3:
+            sys.exit("okr-check: usage: okr-check escalate DIR REASON")
+        reason = " ".join(a[2:])
+        del a[2:]
+        return escalate(one_dir("escalate DIR REASON"), reason)
+    if cmd == "draft":
+        print(source(one_dir("draft [DIR]"))[0])
+        return 0
+    if cmd == "clock":
+        alive_until = opt("--alive-until")
+        try:
+            return clock(one_dir("clock DIR [--alive-until EPOCH]"), alive_until)
+        except Busy:
+            sys.exit("okr-check: another check of this run is still going. The clocks were not moved.")
+    if cmd == "try":
+        if len(a) > 3 or any(x.startswith("-") for x in a[1:]):
+            sys.exit("okr-check: usage: okr-check try [DIR] [COPY]")
+        root = os.path.abspath(a[1] if len(a) > 1 else ".")
+        copy = os.path.abspath(a[2]) if len(a) > 2 else root
+        if not os.path.isdir(root) or not os.path.isdir(copy):
+            sys.exit("okr-check: %s is not a directory" % (copy if os.path.isdir(root) else root))
+        try:
+            rows, changes, bad = trial(root, copy)
+        except Bad as e:
+            sys.exit("okr-check: the draft in %s has problems.\n%s" % (source(root)[0], e))
+        print("okr-check try: the draft in %s, checked in %s. Nothing was locked.\n" % (source(root)[0], copy))
+        for c in changes:
+            print("  change: " + c)
+        for c in bad:
+            print("  REFUSED by lock: " + c)
+        print(table(rows, None))
+        return 0
+    if cmd == "score":
+        verbose, as_json = flag("-v"), flag("--json")
+        requested_version = opt("--gate-version")
+        if len(a) not in (2, 3) or any(x.startswith("-") for x in a[1:]):
+            sys.exit("okr-check: usage: okr-check score DIR [COPY] [-v] [--json] [--gate-version N]")
+        root, copy = os.path.abspath(a[1]), os.path.abspath(a[-1])
+        gdir, version = gate(root)
+        if not gdir:
+            sys.exit("okr-check: nothing is locked for %s. The first argument of score is the run directory, "
+                     "the second is the copy to score." % root)
+        if requested_version is not None:
+            if not DIGITS.fullmatch(requested_version) or not 0 < int(requested_version) <= version:
+                sys.exit("okr-check: --gate-version must name a locked version of this run")
+            version = int(requested_version)
+            gdir = os.path.join(run_home(root), "gates", str(version))
+            if not os.path.isfile(os.path.join(gdir, "OKR.md")) or os.path.exists(os.path.join(gdir, "NOT-USED")):
+                sys.exit("okr-check: requested gate version was not locked")
+        if not os.path.isdir(copy):
+            sys.exit("okr-check: %s is not a directory" % copy)
+        try:
+            spec = parse(read(os.path.join(gdir, "OKR.md")))
+        except Bad as e:
+            sys.exit("okr-check: the goal file cannot be used.\n%s" % e)
+        rows, started = [], time.monotonic()
+        for kr in spec["krs"]:
+            value, met, ev = ("closed", True, "") if kr["closed"] else run_check(kr, copy, os.path.join(gdir, "okr"))
+            rows.append(dict(kr, title=kr["text"], value=value, met=met, evidence=ev))
+            if verbose and not met and not as_json:
+                print(ev)
+        if as_json:
+            print(json.dumps({"schema_version": 1, "run_dir": os.path.realpath(root),
+                              "copy": os.path.realpath(copy), "gate": gdir, "gate_version": version,
+                              "rows": rows, "met": sum(r["met"] for r in rows), "total": len(rows),
+                              "evaluation_seconds": round(time.monotonic() - started, 6)}, ensure_ascii=False))
+        else:
+            print("okr-check score: %s, checks of %s. Nothing was recorded.\n" % (copy, gdir))
+            print(table(rows, None))
+            print("MET: %d/%d" % (sum(1 for r in rows if r["met"]), len(rows)))
+        return 0
+    if os.environ.get("RSEARCH_ROLE") == "worker":
+        # Only the Stop hook records a check for the working session. Asked by hand, it gets the read-only score
+        # of its run directory.
+        more = ["-v"] if flag("-v") else []
+        root = os.path.abspath(a[0]) if a else os.environ.get("RSEARCH_DIR") or os.getcwd()
+        os.execv(sys.executable, [sys.executable, "-B", os.path.abspath(__file__), "score", root] + more)
+    root = one_dir("[DIR]", 0)
+    with Locked(root):
+        facts, st = check(root, "manual")
+        save_state(root, st)
+    print(facts["table"])
+    print("STATUS: %s%s" % (facts["status"], " (%s)" % facts["note"] if facts["note"] else ""))
+    return 1 if facts["error"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

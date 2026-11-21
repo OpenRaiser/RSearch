@@ -1,0 +1,11 @@
+# Search spec: what to optimize, what must not be violated, and along which dimensions to search.
+# okr-check lock freezes it together with the goal.
+objective:
+  description: ""
+  maximize: ""          # name of the main metric; change the key to minimize to minimize it. Its value comes from the KR named by evaluation.primary_kr
+  constraints: []       # declaration only. Constraints that must be enforced belong in guardrail KRs in OKR.md
+search_space: {}        # dimension: [option, option], for example  data_pipeline: [baseline, dedup]
+evaluation:
+  primary_kr: KR1
+maintenance:
+  every_batches: 5      # schedule code maintenance every N completed batches; 0 = never

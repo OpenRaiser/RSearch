@@ -1,0 +1,20 @@
+# rsearch runtime configuration. A project may override keys in .rsearch/config.yaml.
+# No key is stored here: both sessions reuse Claude Code's existing login.
+worker:                     # search: cheap model with ultracode dynamic workflows
+  model: "sonnet"
+  effort: max
+advisor:                    # supervise, advise, accept: strong model, in parallel with the worker
+  model: "opus"
+  effort: high
+  fallback:                 # a session has one effort: fallback uses the same effort as the advisor
+    model: "sonnet"
+    effort: high
+  interval_minutes: 30      # how often the advisor runs a patrol round
+workflow:
+  max_agents_at_once: 128   # concurrency cap of one workflow; the actual width is set by the workflow the worker writes
+  size: unrestricted
+permission_mode: dontAsk    # or auto
+gateway:                    # empty = use what the login shell has
+  base_url: ""
+  custom_headers: ""
+trash_dir: "~/.rsearch-trash"

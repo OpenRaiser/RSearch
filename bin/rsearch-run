@@ -1,0 +1,814 @@
+#!/usr/bin/env python3.12
+"""rsearch-run: the two sessions of one rsearch project. No model runs in this script.
+
+  rsearch-run DIR --go        start the sessions that the status needs, or take over the ones that are alive
+  rsearch-run DIR --status    the goal and both sessions. Read-only. This is also the default
+  rsearch-run DIR --recover   start again what should be working and is not alive. Safe to repeat
+  rsearch-run DIR --stop      pause: write PAUSED, then stop both sessions
+  rsearch-run DIR --wait      stay until the goal is DONE, HUMAN or PAUSED; start again what dies meanwhile
+  --json                      one JSON object instead of text
+
+  worker    cheap model, ultracode: it searches with wide dynamic workflows. Its Stop hook (okr-check) does not
+            let it stop while a KR that it can move is open
+  advisor   strong model, in parallel: it reads the evidence, publishes advice, sends it to the worker, accepts
+
+The sessions are background sessions of the native CLI (claude --bg). Its supervisor keeps them, not this script:
+they go on when the session or the terminal that started them ends. Their names are rs-<id>-worker and
+rs-<id>-advisor. The goal must be locked first (okr-check lock).
+
+Which sessions a status needs: WORKING both; STALLED, REVIEW and WAITING the advisor; DONE and HUMAN none.
+The status is the one that the last check of the gate recorded: the worker's Stop hook and the advisor run the
+checks. This script runs one itself only when nothing is recorded, and for --go and --recover in STALLED and
+WAITING, where only a check can move the status on. --status never runs one.
+Only --go ends a pause. --recover never does, and it changes no goal and no budget. A session that is alive is
+never started twice: when it is idle, the result lists a message for it, and the caller sends that message with
+SendMessage. A session that waits for a permission or for the trust of the workspace is left alone (exit 3).
+Nothing here survives a restart of the machine by itself: run --recover (or --go) afterwards.
+
+Exit codes: 0 ok (--go: started or taken over, NOT "the goal is done"; --wait: DONE); 1 error; 2 wrong usage,
+or nothing is locked; 3 a person has to act (HUMAN, a blocked session, PAUSED for --recover and --wait);
+128+N --wait was ended by signal N (the sessions go on).
+Files: DIR/.rsearch/runtime/ (sessions.json, settings-*.json, advisor-brief.md, PAUSED), DIR/.claude/rules/rsearch.md.
+"""
+import fcntl, json, os, re, shlex, signal, subprocess, sys, time, uuid
+from contextlib import contextmanager
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+from rsearch_lib import (SKILL, ConfigError, control_dir, copies_dir, document, gate, load_config,  # noqa: E402
+                         metadata_dir, run_home, run_id, session_logs, state_home, write_text_atomic as write_text)
+
+TEMPLATE = os.path.join(SKILL, "template")
+ROLES = ("worker", "advisor")
+ACTIVE = ("WORKING", "STALLED", "REVIEW", "WAITING")
+DENY = ["Bash(rm *)", "Bash(rmdir *)", "Bash(git clean *)", "Bash(git reset --hard *)"]
+# This hook allows every tool call. The deny rules still block: Claude Code evaluates them before a hook's answer.
+ALLOW_HOOK = "printf %s " + shlex.quote(json.dumps({"hookSpecificOutput": {
+    "hookEventName": "PreToolUse", "permissionDecision": "allow",
+    "permissionDecisionReason": "rsearch: only the deny rules of this run block a tool"}}, ensure_ascii=False))
+# Claude Code lets a session stop when its Stop hook fails with any code but 2, and when it exits 2 with nothing
+# on stdout. A hook that cannot run must keep the session working, so every block prints one line on stdout.
+STOP_GUARD = ('; rc=$?; case $rc in 0) exit 0;; 2) echo "okr-check: this stop is blocked."; exit 2;; '
+              '*) echo "okr-check: this stop is blocked."; echo "okr-check: the Stop hook failed (exit $rc), '
+              'so this stop was not checked. Write this into JOURNAL.md under \'## Blockers\'." >&2; exit 2;; esac')
+PARENT = re.compile(r"^(CLAUDECODE|CLAUDE_CODE_.*|CLAUDE_EFFORT|CLAUDE_PID|TMUX.*|RSEARCH_.*)$")
+_LOGIN = None
+
+
+class Fail(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code, self.message = code, message
+
+
+class Opts:
+    mode, json, root, help = "status", False, None, False
+
+
+def parse_args(argv):
+    o, positional, modes = Opts(), [], []
+    for x in argv:
+        if x in ("-h", "--help"):
+            o.help = True
+        elif x == "--json":
+            o.json = True
+        elif x in ("--go", "--status", "--recover", "--stop", "--wait"):
+            modes.append(x[2:])
+        elif x.startswith("-"):
+            raise Fail(2, "unknown option %s." % x)
+        else:
+            positional.append(x)
+    if len(set(modes)) > 1:
+        raise Fail(2, "use only one of --go, --status, --recover, --stop, --wait.")
+    if len(positional) != 1 and not o.help:
+        raise Fail(2, "usage: rsearch-run DIR [--go|--status|--recover|--stop|--wait] [--json]")
+    o.mode = modes[0] if modes else "status"
+    o.root = positional[0] if positional else None
+    return o
+
+
+class Ctx:
+    def __init__(self, root, cfg, opts):
+        self.root, self.cfg, self.opts = root, cfg, opts
+        self.meta, self.home, self.run_id = metadata_dir(root), state_home(root), run_id(root)
+        self.runtime = os.path.join(control_dir(root), "runtime")
+        self.manifest_path = os.path.join(self.runtime, "sessions.json")
+        self.paused_path = os.path.join(self.runtime, "PAUSED")
+        self.brief_path = os.path.join(self.runtime, "advisor-brief.md")
+        self.settings_path = {r: os.path.join(self.runtime, "settings-%s.json" % r) for r in ROLES}
+        self.rules_path = os.path.join(root, ".claude", "rules", "rsearch.md")
+        self.names = {r: "rs-%s-%s" % (self.run_id, r) for r in ROLES}
+        self.python = os.environ.get("RSEARCH_PYTHON") or "python3.12"
+        self.cli = shlex.split(os.environ.get("RSEARCH_CLI", "claude"))
+        if not self.cli:
+            raise Fail(2, "RSEARCH_CLI is empty.")
+        self.fallback = (cfg["advisor"].get("fallback") or {}).get("model")
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%S%z")
+
+
+def read_text(path, limit=1 << 20):
+    """The text of a regular file. Anything else (a pipe, a device, no file) gives ''."""
+    try:
+        if not os.path.isfile(path):
+            return ""
+        with open(path, "rb") as f:
+            return f.read(limit).decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def finish(ctx_or_opts, data, lines, code=0, error=None):
+    opts = getattr(ctx_or_opts, "opts", ctx_or_opts)
+    data = dict(data, ok=code == 0 and error is None)
+    if error is not None:
+        data["error"] = error
+    if opts.json:
+        print(json.dumps(data, ensure_ascii=False))
+    else:
+        for line in lines:
+            print(line)
+        if error is not None:
+            print("rsearch-run: " + error)
+    return code
+
+
+def payload(ctx, status=None):
+    data = {"root": ctx.root, "mode": ctx.opts.mode, "paused": paused(ctx), "locked": bool(gate(ctx.root)[0])}
+    if status:
+        data["status"] = status
+    return data
+
+
+# ------------------------------------------------------------------------------------ the environment of a start
+
+def parent_var(key):
+    """A variable of the session that runs this script (its id, its model routing, its message channel)."""
+    if PARENT.match(key):
+        return True
+    low = key.lower()
+    if low == "crosssessioninbound":
+        return True
+    return low.startswith("claude_") and any(word in low for word in ("message", "session")) \
+        and low != "claude_code_child_session"
+
+
+def login_env():
+    """The environment of a login shell, so that a new session does not get the model and the ids of the
+    session that runs this script. RSEARCH_LOGIN_ENV=0: this process's environment without those variables."""
+    global _LOGIN
+    login_shell = os.environ.get("RSEARCH_LOGIN_ENV", "1") != "0"
+    if login_shell and _LOGIN is not None:
+        return dict(_LOGIN)
+    minimal = {"HOME": os.path.expanduser("~"), "USER": os.environ.get("USER", "root"),
+               "LOGNAME": os.environ.get("USER", "root"), "TERM": "xterm-256color",
+               "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+               "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}
+    if not login_shell:
+        found = dict(os.environ)
+    else:
+        try:
+            raw = subprocess.run(["bash", "-lc", r"printf '\0RSEARCH-ENV\0'; env -0"], env=minimal,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                 timeout=60).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            raw = b""
+        found = {}
+        for item in raw.partition(b"\0RSEARCH-ENV\0")[2].split(b"\0"):      # a profile can print text before the mark
+            k, _, v = item.partition(b"=")
+            k = k.decode("utf-8", "replace")
+            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k) and k not in ("_", "SHLVL", "OLDPWD", "PWD"):
+                found[k] = v.decode("utf-8", "replace")
+    found = {k: v for k, v in found.items() if not parent_var(k)} or minimal
+    for k in ("CLAUDE_CONFIG_DIR", "PATH", "CLAUDE_CODE_CHILD_SESSION", "RSEARCH_PYTHON"):
+        if k in os.environ:
+            found[k] = os.environ[k]
+    if login_shell:
+        _LOGIN = found
+    return dict(found)
+
+
+def cli_env(ctx):
+    """For the native CLI. Its supervisor is shared by all projects: what belongs to one session (its role, its
+    project) is in that session's settings file, not here."""
+    env = login_env()
+    for key, value in (("ANTHROPIC_BASE_URL", ctx.cfg["gateway"].get("base_url")),
+                       ("ANTHROPIC_CUSTOM_HEADERS", ctx.cfg["gateway"].get("custom_headers"))):
+        if value:
+            env[key] = value
+    return env
+
+
+# --------------------------------------------------------------------------------------------------- the gate
+
+def run_checker(ctx, args, timeout=3700):
+    argv = shlex.split(os.environ.get("RSEARCH_OKR_CHECK", "")) or [os.path.join(BIN, "okr-check")]
+    if len(argv) == 1:
+        argv = [ctx.python, "-B", argv[0]]
+    env = {k: v for k, v in os.environ.items() if k != "RSEARCH_ROLE"}
+    env.update({"RSEARCH_HOME": ctx.home, "RSEARCH_DIR": ctx.root, "RSEARCH_RUN": ctx.run_id,
+                "PYTHONDONTWRITEBYTECODE": "1"})
+    try:
+        p = subprocess.run(argv + list(args), cwd=ctx.root, env=env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Fail(1, "the check did not end in %d seconds." % timeout)
+    except OSError as exc:
+        raise Fail(2, "cannot run the check: %s" % exc)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
+
+
+def check_status(ctx):
+    """Run the locked checks now. -> the status, which is the last line of the output: 'STATUS: X'."""
+    rc, text = run_checker(ctx, [ctx.root])
+    last = ((text or "").strip().splitlines() or [""])[-1]
+    found = re.match(r"^STATUS:\s*([A-Z]+)", last)
+    status = found.group(1) if found else None
+    if rc and status != "HUMAN":
+        raise Fail(1, "the check itself fails (exit %s): %s" % (rc, " ".join(text.split())[-300:]))
+    if not status:
+        raise Fail(1, "the check printed no STATUS line.")
+    return status
+
+
+def recorded_status(ctx):
+    try:
+        return str(json.loads(read_text(os.path.join(run_home(ctx.root), "state.json"))).get("last_status") or "") or None
+    except (ValueError, AttributeError):
+        return None
+
+
+def gate_status(ctx):
+    """The recorded status. A check runs when nothing is recorded, and in STALLED and WAITING: there no working
+    session runs checks, and only a check sees new advice or an outside result and moves the status on."""
+    status = recorded_status(ctx)
+    if status in (None, "STALLED", "WAITING"):
+        status = check_status(ctx)
+    if status not in ACTIVE + ("HUMAN", "DONE"):
+        raise Fail(1, "unknown gate status %r." % status)
+    return status
+
+
+def paused(ctx):
+    return os.path.exists(ctx.paused_path)
+
+
+def clear_paused(ctx):
+    """Only --go does this. The marker gets a new name: nothing is deleted."""
+    if paused(ctx):
+        target = "%s.resumed-%s-%s" % (ctx.paused_path, time.strftime("%Y%m%d%H%M%S"), uuid.uuid4().hex[:8])
+        try:
+            os.rename(ctx.paused_path, target)
+        except OSError as exc:
+            raise Fail(1, "cannot clear %s: %s" % (ctx.paused_path, exc))
+
+
+@contextmanager
+def session_lock(ctx, wait=0):
+    """One command at a time starts or stops the sessions of a project."""
+    os.makedirs(ctx.runtime, exist_ok=True)
+    with open(os.path.join(ctx.runtime, "sessions.lock"), "w") as f:
+        end = time.time() + wait
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.time() >= end:
+                    raise Fail(1, "another rsearch-run command holds the session lock of this project; try again.")
+                time.sleep(0.1)
+        yield
+
+
+# ----------------------------------------------------------------------------------------- the native sessions
+
+def cli(ctx, args, what, timeout=60):
+    try:
+        p = subprocess.run(ctx.cli + list(args), cwd=ctx.root, env=cli_env(ctx), stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise Fail(1, "%s did not end in %d seconds." % (what, timeout))
+    except OSError as exc:
+        raise Fail(2, "cannot run %s: %s" % (ctx.cli[0], exc))
+    out = p.stdout.decode("utf-8", "replace")
+    if p.returncode:
+        low = out.lower()
+        if "not trusted" in low or "workspace trust" in low or "trust dialog" in low:
+            raise Fail(2, "the native CLI reports that this workspace is not trusted. Accept the workspace trust "
+                          "dialog in %s yourself; rsearch writes no trust marker." % ctx.root)
+        raise Fail(1, "%s failed (exit %s): %s" % (what, p.returncode, " ".join(out.split())[-300:]))
+    return out
+
+
+def list_sessions(ctx):
+    """Every native session. A response that cannot be read is an error, never 'there are no sessions'."""
+    try:
+        data = json.loads(cli(ctx, ["agents", "--json", "--all"], "the native session list"))
+    except ValueError:
+        raise Fail(1, "the native session list returned no JSON.")
+    if isinstance(data, dict):
+        data = next((v for v in data.values() if isinstance(v, list)), None)
+    if not isinstance(data, list) or any(not isinstance(e, dict) for e in data):
+        raise Fail(1, "the native session list returned an unknown JSON shape.")
+    return data
+
+
+def entry_live(entry):
+    # "state" is the state of a turn: a failed turn can leave its process alive, and the supervisor puts the
+    # process of an idle session to sleep. Only a process means alive.
+    if "pid" in entry:
+        return isinstance(entry["pid"], int) and entry["pid"] > 0
+    return entry.get("status") in ("busy", "waiting", "idle")
+
+
+def entry_blocked(entry):
+    return (str(entry.get("state") or "").lower() == "blocked"
+            or "permission" in str(entry.get("waitingFor") or "").lower())
+
+
+def entry_idle(entry):
+    return str(entry.get("state") or "").lower() == "done" or str(entry.get("status") or "").lower() == "idle"
+
+
+def entry_state(entry):
+    return str(entry.get("state") or entry.get("status") or "unknown").lower()
+
+
+def entry_id(entry):
+    return str(entry.get("id") or entry.get("sessionId") or "")
+
+
+def match_entry(ctx, entries, record, role):
+    """The session of a role: by its full session id, or by its exact name in this directory. Never another one."""
+    sid, found = (record or {}).get("session_id"), {}
+    for entry in entries:
+        if entry.get("kind") not in (None, "background"):
+            continue
+        cwd = str(entry.get("cwd") or ctx.root)
+        here = os.path.realpath(cwd if os.path.isabs(cwd) else os.path.join(ctx.root, cwd)) == ctx.root
+        if (sid and entry.get("sessionId") == sid) or (here and entry.get("name") == ctx.names[role]):
+            found[entry_id(entry) or id(entry)] = entry
+    if len(found) > 1:
+        raise Fail(1, "the native list has more than one session for %s; neither is touched." % ctx.names[role])
+    return next(iter(found.values()), None)
+
+
+def load_manifest(ctx):
+    text = read_text(ctx.manifest_path)
+    if not text.strip():
+        return {"version": 1, "root": ctx.root, "names": dict(ctx.names), "roles": {}}
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise Fail(1, "cannot read %s: %s" % (ctx.manifest_path, exc))
+    roles = data.get("roles", {}) if isinstance(data, dict) else None
+    if not isinstance(roles, dict) or any(r not in ROLES or not isinstance(v, dict) for r, v in roles.items()):
+        raise Fail(1, "%s is not a session manifest." % ctx.manifest_path)
+    if os.path.realpath(str(data.get("root") or "")) != ctx.root:
+        raise Fail(1, "%s belongs to another directory: %s" % (ctx.manifest_path, data.get("root")))
+    ids = [r["session_id"] for r in roles.values() if r.get("session_id")]
+    if len(ids) != len(set(ids)):
+        raise Fail(1, "%s gives the same session id to both roles." % ctx.manifest_path)
+    return dict(data, roles=roles, names=dict(ctx.names))
+
+
+def save_manifest(ctx, manifest):
+    manifest.update({"version": 1, "root": ctx.root, "names": dict(ctx.names), "updated_at": now()})
+    write_text(ctx.manifest_path, json.dumps(manifest, ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
+
+def new_record(ctx, role, sid):
+    return {"role": role, "name": ctx.names[role], "session_id": sid, "native_id": "", "state": "new",
+            "created_at": now(), "launch_count": 0, "recovery_attempts": 0, "last_recovery_at": None}
+
+
+def adopt(record, entry):
+    """Write what the native list says about a session into its record."""
+    if entry.get("sessionId"):
+        record["session_id"] = str(entry["sessionId"])      # the CLI may have replaced the id that was asked for
+    record["native_id"] = entry_id(entry) or record.get("native_id", "")
+    was_launching = record.get("state") == "launching"
+    record["state"], record["last_state_at"] = entry_state(entry), now()
+    if entry_live(entry) and not entry_blocked(entry) and not was_launching:
+        record["recovery_attempts"] = 0                     # it counts the starts since the session last ran by itself
+
+
+# --------------------------------------------------------------------------------- what a session is started with
+
+def render(ctx, name):
+    text = read_text(os.path.join(TEMPLATE, name))
+    if not text:
+        raise Fail(2, "the template %s is missing." % os.path.join(TEMPLATE, name))
+    for key, value in (("{DIR}", ctx.root), ("{META}", ctx.meta), ("{BIN}", BIN), ("{COPIES}", copies_dir(ctx.root)),
+                       ("{WORKER}", ctx.names["worker"]), ("{ADVISOR}", ctx.names["advisor"]),
+                       ("{INTERVAL}", str(ctx.cfg["advisor"]["interval_minutes"])),
+                       ("{FORMAT}", os.path.join(TEMPLATE, "FORMAT.md"))):
+        text = text.replace(key, value)
+    return text
+
+
+def settings_for(ctx, role):
+    """The --settings of one session. Permissions: only the deny rules block. The working session also cannot
+    edit, with the file tools, the goal, the status, the advice, its own rules and the locked versions."""
+    def hook(which, timeout, extra=""):
+        command = "RSEARCH_HOME=%s %s -B %s hook %s --dir %s%s" % (
+            shlex.quote(ctx.home), ctx.python, shlex.quote(os.path.join(BIN, "okr-check")), which,
+            shlex.quote(ctx.root), extra)
+        return [{"hooks": [{"type": "command", "command": command + (STOP_GUARD if which == "stop" else ""),
+                            "timeout": timeout}]}]
+    # BASH_MAX_TIMEOUT_MS: the longest timeout that the model can give to one command (7 days).
+    env = {"RSEARCH_HOME": ctx.home, "RSEARCH_DIR": ctx.root, "RSEARCH_RUN": ctx.run_id, "RSEARCH_ROLE": role,
+           "CLAUDE_CODE_RETRY_WATCHDOG": "1", "BASH_MAX_TIMEOUT_MS": str(7 * 86400 * 1000)}
+    hooks = {"PreToolUse": [{"matcher": "", "hooks": [{"type": "command", "command": ALLOW_HOOK, "timeout": 10}]}],
+             "StopFailure": hook("fail", 30)}
+    settings = {"env": env, "hooks": hooks, "permissions": {"allow": [], "deny": list(DENY)},
+                "worktree": {"bgIsolation": "none"}}            # both sessions work in DIR itself
+    if role == "advisor":
+        hooks["SessionStart"] = hook("start", 30, " --brief " + shlex.quote(ctx.brief_path))
+        return settings
+    env["CLAUDE_CODE_WORKFLOW_MAX_CONCURRENT_AGENTS"] = str(ctx.cfg["workflow"]["max_agents_at_once"])
+    settings.update({"ultracode": True, "workflowSizeGuideline": ctx.cfg["workflow"]["size"]})
+    hooks.update({"Stop": hook("stop", 3600), "SessionStart": hook("start", 30)})
+    settings["permissions"]["deny"] += (
+        ["Edit(/%s/**)" % ctx.home]
+        + ["Edit(/%s)" % document(ctx.root, name) for name in ("OKR.md", "STATUS.md", "ADVISOR.md")]
+        + ["Edit(/%s/**)" % os.path.join(control_dir(ctx.root), "evidence"), "Edit(/%s)" % ctx.rules_path])
+    return settings
+
+
+def write_session_files(ctx):
+    """The advisor's brief, the worker's rules and both settings files. Written again before every start:
+    Claude Code does not restore --settings on --resume."""
+    write_text(ctx.brief_path, render(ctx, "ADVISOR-BRIEF.md"))
+    where = os.path.dirname(ctx.rules_path)
+    os.makedirs(where, exist_ok=True)
+    if os.path.realpath(where) != where:
+        raise Fail(2, "%s leads outside %s through a link." % (where, ctx.root))
+    write_text(ctx.rules_path, render(ctx, "WORKER.md"))
+    for role in ROLES:
+        write_text(ctx.settings_path[role],
+                   json.dumps(settings_for(ctx, role), ensure_ascii=False, indent=1, sort_keys=True) + "\n")
+
+
+def prompt_for(ctx, role, status, fresh=False):
+    if role == "advisor":
+        return read_text(ctx.brief_path) if fresh else "Status is %s. Do one round according to the brief." % status
+    if fresh:
+        return "Start according to .claude/rules/rsearch.md. Read %s and %s first." % (
+            document(ctx.root, "OKR.md"), document(ctx.root, "STATUS.md"))
+    return "Status is WORKING: KRs are still unmet. Read %s and %s, then continue." % (
+        document(ctx.root, "STATUS.md"), document(ctx.root, "ADVISOR.md"))
+
+
+def launch(ctx, role, record, resume, status):
+    """A native start (never -p). A session that is not alive is resumed with its full session id."""
+    record.update(model=ctx.cfg[role]["model"], effort=ctx.cfg[role]["effort"])     # what the configuration says now
+    argv = ["--bg", "--resume" if resume else "--session-id", str(record["session_id"]), "--name", ctx.names[role],
+            "--model", record["model"], "--effort", record["effort"], "--permission-mode", ctx.cfg["permission_mode"],
+            "--settings", ctx.settings_path[role]]
+    if role == "advisor":
+        record["fallback_model"] = ctx.fallback
+        argv += ["--fallback-model", ctx.fallback] if ctx.fallback else []
+    cli(ctx, argv + [prompt_for(ctx, role, status, fresh=not resume)], "the native start of the %s" % role, 120)
+    record["launch_count"] = int(record.get("launch_count") or 0) + 1
+    record["state"], record["last_state_at"] = "launching", now()
+    if resume:
+        record["last_recovery_at"] = now()
+
+
+def find_after_launch(ctx, role, record):
+    try:
+        end = time.time() + max(0.0, float(os.environ.get("RSEARCH_REFRESH_WAIT", "2")))
+    except ValueError:
+        end = time.time() + 2
+    last = ""
+    while True:
+        try:
+            entry = match_entry(ctx, list_sessions(ctx), record, role)
+            if entry:
+                adopt(record, entry)
+                return entry
+        except Fail as exc:
+            last = " " + exc.message
+        if time.time() >= end:
+            raise Fail(1, "the native list does not show %s after its start; no second one is created.%s"
+                       % (ctx.names[role], last))
+        time.sleep(0.1)
+
+
+def reconcile(ctx, manifest, entries, status, mode):
+    """Take over the sessions that are alive and start the others that the status needs. --go creates a session
+    that never existed. --recover only resumes what this project started before."""
+    started, messages, errors, human = [], [], [], False
+
+    def note(role, action, record, entry):
+        started.append({"role": role, "action": action, "name": ctx.names[role],
+                        "session_id": record.get("session_id"), "native_id": entry_id(entry) if entry else "",
+                        "state": entry_state(entry) if entry else "unknown"})
+
+    for role in (ROLES if status == "WORKING" else ("advisor",) if status in ACTIVE else ()):
+        name, record = ctx.names[role], manifest["roles"].get(role)
+        entry = match_entry(ctx, entries, record, role)
+        if entry is not None and entry_live(entry):
+            if record is None:
+                record = manifest["roles"][role] = new_record(ctx, role, "")
+            adopt(record, entry)
+            note(role, "adopted", record, entry)
+            if entry_blocked(entry):
+                human = True
+                errors.append("%s is blocked and waits for a person: %s"
+                              % (name, entry.get("waitingFor") or entry_state(entry)))
+            elif entry_idle(entry):
+                messages.append({"to": name, "text": prompt_for(ctx, role, status)})
+            continue
+        if entry is not None and entry_blocked(entry):
+            human = True
+            errors.append("%s is blocked and waits for a person; it was not started again." % name)
+            continue
+        if record is None and mode != "go":
+            errors.append("%s was not started by this project; run --go." % name)
+            continue
+        resume = record is not None or entry is not None        # a session with this name exists: never a second one
+        unrecorded = record is None
+        if unrecorded:
+            record = manifest["roles"][role] = new_record(ctx, role, "" if resume else str(uuid.uuid4()))
+        if entry is not None and entry.get("sessionId"):
+            record["session_id"] = str(entry["sessionId"])
+        if not record.get("session_id"):
+            if unrecorded:
+                del manifest["roles"][role]
+            errors.append("%s has no saved session id; it was not started." % name)
+            continue
+        if resume:
+            record["recovery_attempts"] = int(record.get("recovery_attempts") or 0) + 1   # for diagnosis; no limit
+        write_session_files(ctx)
+        try:
+            launch(ctx, role, record, resume, status)
+        except Fail as exc:
+            if not resume:
+                del manifest["roles"][role]
+            if "not trusted" in exc.message:
+                raise
+            errors.append(exc.message)
+            continue
+        save_manifest(ctx, manifest)
+        action = "resumed" if resume else "created"
+        try:
+            entry = find_after_launch(ctx, role, record)
+        except Fail as exc:
+            errors.append(exc.message)
+            note(role, action + "-unrefreshed", record, None)
+            continue
+        note(role, action, record, entry)
+        if entry_blocked(entry):
+            human = True
+            errors.append("%s is blocked and waits for a person after its start." % name)
+    return {"started": started, "messages": messages, "errors": errors, "human": human}
+
+
+def ensure(ctx, status, mode, wait=0):
+    with session_lock(ctx, wait):
+        manifest = load_manifest(ctx)
+        if mode != "go" and not manifest["roles"]:
+            raise Fail(1, "this project has no session yet; run --go first.")
+        entries = list_sessions(ctx)
+        alive = [e for e in (match_entry(ctx, entries, manifest["roles"].get(r), r) for r in ROLES)
+                 if e and entry_live(e)]
+        if not alive and not os.environ.get("RSEARCH_ROLE"):
+            # No session of the run is alive. The time since its last sign of life does not count for the rules
+            # budget and patience. A transcript that grew is a sign of life: an advisor that worked for hours
+            # without a check was alive in that time.
+            seen = [t for t in (last_written(ctx, r.get("session_id")) for r in manifest["roles"].values()) if t]
+            rc, text = run_checker(ctx, ["clock", ctx.root] + (["--alive-until", "%d" % max(seen)] if seen else []),
+                                   timeout=120)
+            if rc:
+                raise Fail(2, "the gate could not set its clocks: %s" % " ".join(text.split())[-300:])
+        if mode == "go":
+            clear_paused(ctx)
+        try:
+            return reconcile(ctx, manifest, entries, status, mode)
+        finally:
+            if manifest["roles"]:
+                save_manifest(ctx, manifest)
+
+
+def report(ctx, status, result, last_line=None):
+    data = dict(payload(ctx, status), started=result["started"], messages=result["messages"], errors=result["errors"])
+    lines = ["status: %s" % status]
+    lines += ["%s: %s (%s, session %s)" % (x["role"], x["action"], x["name"], x["session_id"] or "-")
+              for x in result["started"]]
+    lines += ["message for %s (send it with SendMessage): %s" % (m["to"], m["text"]) for m in result["messages"]]
+    if result["human"] or result["errors"]:
+        return finish(ctx, data, lines, 3 if result["human"] else 1,
+                      "; ".join(result["errors"]) or "a person has to act.")
+    return finish(ctx, data, lines + ([last_line] if last_line else []), 0)
+
+
+# --------------------------------------------------------------------------------------------------- commands
+
+def rest(ctx, status):
+    """DONE and HUMAN need no session: nothing is started."""
+    data = dict(payload(ctx, status), started=[], messages=[], errors=[])
+    if status == "DONE":
+        return finish(ctx, data, ["status: DONE. No session was started."], 0)
+    return finish(ctx, data, ["status: HUMAN. No session was started; a person has to decide."], 3)
+
+
+def cmd_go(ctx):
+    if not gate(ctx.root)[0]:
+        raise Fail(2, "nothing is locked for %s. Lock the goal first: okr-check lock." % ctx.root)
+    status = gate_status(ctx)
+    if status in ("DONE", "HUMAN"):
+        return rest(ctx, status)
+    return report(ctx, status, ensure(ctx, status, "go"),
+                  "the sessions are started or taken over. The status of the goal is %s, not DONE." % status)
+
+
+def cmd_recover(ctx):
+    if paused(ctx):
+        return finish(ctx, payload(ctx), ["PAUSED. --recover never ends a pause."], 3,
+                      "the run is PAUSED; only --go ends a pause.")
+    if not gate(ctx.root)[0]:
+        raise Fail(2, "nothing is locked for %s. Lock the goal first: okr-check lock." % ctx.root)
+    status = gate_status(ctx)
+    if status in ("DONE", "HUMAN"):
+        return rest(ctx, status)
+    return report(ctx, status, ensure(ctx, status, "recover"))
+
+
+def cmd_stop(ctx):
+    write_text(ctx.paused_path, "paused %s by --stop\n" % now())        # before any session is stopped
+    stopped, errors = [], []
+    with session_lock(ctx, wait=30):
+        manifest = load_manifest(ctx)
+        entries = list_sessions(ctx) if manifest["roles"] else []
+        for role in ROLES:
+            record = manifest["roles"].get(role)
+            entry = match_entry(ctx, entries, record, role) if record else None
+            if entry is None or not entry_live(entry):
+                continue
+            try:
+                cli(ctx, ["stop", entry_id(entry)], "stopping %s" % ctx.names[role])
+            except Fail as exc:
+                errors.append(exc.message)
+                continue
+            record.update({"state": "stopped", "native_id": entry_id(entry), "last_state_at": now()})
+            stopped.append({"role": role, "name": ctx.names[role], "native_id": entry_id(entry)})
+        if manifest["roles"]:
+            save_manifest(ctx, manifest)
+    data = dict(payload(ctx), paused=True, stopped=stopped, errors=errors)
+    lines = ["PAUSED: %s" % ctx.paused_path] + ["stopped the %s (%s)" % (x["role"], x["name"]) for x in stopped]
+    if errors:
+        return finish(ctx, data, lines, 1, "; ".join(errors))
+    return finish(ctx, data, lines + ["the sessions are stopped." if stopped else "no session of this project was running."], 0)
+
+
+def last_written(ctx, session_id):
+    """When the transcript of a session, or of one of its agents, last grew (seconds since the epoch), or None."""
+    newest = 0.0
+    for base in session_logs(ctx.root) if session_id else ():
+        paths = [os.path.join(base, "%s.jsonl" % session_id)]
+        for d, _, files in os.walk(os.path.join(base, str(session_id))):
+            paths += [os.path.join(d, name) for name in files if name.endswith(".jsonl")]
+        for path in paths:
+            try:
+                newest = max(newest, os.stat(path).st_mtime)
+            except OSError:
+                pass
+    return newest or None
+
+
+def cmd_status(ctx):
+    status, manifest = recorded_status(ctx), load_manifest(ctx)
+    list_error, entries = None, []
+    try:
+        entries = list_sessions(ctx)
+    except Fail as exc:
+        list_error = exc.message
+    lines = ["root: %s" % ctx.root, "paused: %s" % ("yes (only --go ends it)" if paused(ctx) else "no"),
+             "goal: %s" % ("locked" if gate(ctx.root)[0] else "NOT locked. Lock it with okr-check lock."),
+             "status: %s" % (status or "no check yet")]
+    sessions = {}
+    for role in ROLES:
+        record = manifest["roles"].get(role) or {}
+        try:
+            entry = match_entry(ctx, entries, record, role)
+        except Fail as exc:
+            entry, list_error = None, list_error or exc.message
+        written = last_written(ctx, record.get("session_id"))
+        # quiet_minutes: for how long the session and its agents wrote nothing. A long command also writes nothing:
+        # it is a hint for the one who watches, not a proof that a session hangs.
+        item = {"name": ctx.names[role], "live": bool(entry and entry_live(entry)),
+                "state": entry_state(entry) if entry else record.get("state") or "not started",
+                "waiting_for": entry.get("waitingFor") if entry else None,
+                "session_id": record.get("session_id"), "native_id": entry_id(entry) if entry else record.get("native_id"),
+                "model": record.get("model") or ctx.cfg[role]["model"],
+                "effort": record.get("effort") or ctx.cfg[role]["effort"],
+                "fallback_model": record.get("fallback_model", ctx.fallback) if role == "advisor" else None,
+                "recovery_attempts": record.get("recovery_attempts", 0),
+                "quiet_minutes": round((time.time() - written) / 60, 1) if written else None}
+        sessions[role] = item
+        lines.append("%s: %s%s, %s, model %s (%s)%s, quiet for %s min" % (
+            role, item["state"], "" if item["live"] else " (no process)", item["name"], item["model"], item["effort"],
+            ", fallback %s" % item["fallback_model"] if item["fallback_model"] else "",
+            "?" if item["quiet_minutes"] is None else item["quiet_minutes"]))
+    lines.append("open a session: %s attach <name>" % " ".join(ctx.cli))
+    data = dict(payload(ctx, status), sessions=sessions, list_error=list_error)
+    return finish(ctx, data, lines, 1 if list_error else 0, list_error)
+
+
+def cmd_wait(ctx):
+    """A watcher without a model: it ends with the goal, and it starts again a session that died meanwhile."""
+    try:
+        poll = max(0.05, float(os.environ.get("RSEARCH_POLL", "60")))
+    except ValueError:
+        raise Fail(2, "RSEARCH_POLL is not a number.")
+    got, status, said = {"signal": 0}, None, set()
+    for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(signum, lambda n, frame: got.__setitem__("signal", n))
+
+    def say(line, once=True):
+        if not ctx.opts.json and not (once and line in said):
+            print(line, flush=True)
+        said.add(line)
+
+    while not got["signal"]:
+        if paused(ctx):
+            return finish(ctx, payload(ctx, status), ["PAUSED. The sessions were not touched."], 3, "the run is PAUSED.")
+        if not gate(ctx.root)[0]:
+            raise Fail(2, "nothing is locked for %s. Lock the goal first: okr-check lock." % ctx.root)
+        status = recorded_status(ctx) or status or check_status(ctx)
+        if status in ("DONE", "HUMAN"):
+            return finish(ctx, payload(ctx, status), ["status: %s." % status], 0 if status == "DONE" else 3)
+        if status not in ACTIVE:
+            raise Fail(1, "unknown gate status %r." % status)
+        if not load_manifest(ctx)["roles"]:
+            raise Fail(1, "this project has no session yet; run --go first.")
+        try:
+            result = ensure(ctx, status, "recover", wait=1)
+        except Fail as exc:                 # the list failed, or another command holds the lock: try the next round
+            result = None
+            say("rsearch-run: " + exc.message)
+        if result:
+            for x in result["started"]:
+                if x["action"] != "adopted":
+                    say("%s: %s (%s)" % (x["role"], x["action"], x["name"]), once=False)
+            for m in result["messages"]:
+                say("message for %s (send it with SendMessage): %s" % (m["to"], m["text"]))
+            for e in result["errors"]:
+                say("rsearch-run: " + e)
+            if result["human"]:
+                return finish(ctx, payload(ctx, status), [], 3, "; ".join(result["errors"]) or "a person has to act.")
+        end = time.time() + poll
+        while time.time() < end and not got["signal"]:
+            time.sleep(min(0.2, max(0.01, end - time.time())))
+    return finish(ctx, dict(payload(ctx, status), detached=True),
+                  ["detached by signal %d; the sessions go on." % got["signal"]], 128 + got["signal"])
+
+
+def guard_role(ctx):
+    """A session of a run cannot start, stop or wait for a run. Its advisor can call --recover for its project."""
+    role, mode = os.environ.get("RSEARCH_ROLE"), ctx.opts.mode
+    if mode == "status":
+        return
+    if not role:
+        if os.environ.get("RSEARCH_RUN") and mode in ("go", "stop"):
+            raise Fail(2, "a process of an rsearch run cannot use --%s." % mode)
+        return
+    if mode == "recover" and role == "advisor" and os.path.realpath(os.environ.get("RSEARCH_DIR") or "/") == ctx.root:
+        return
+    raise Fail(2, "the %s session of a run cannot use --%s." % (role, mode))
+
+
+def main(argv=None):
+    raw = list(sys.argv[1:] if argv is None else argv)
+    opts = Opts()
+    opts.json = "--json" in raw
+    try:
+        opts = parse_args(raw)
+        if opts.help:
+            print(__doc__)
+            return 0
+        root = os.path.realpath(opts.root)
+        if not os.path.isdir(root):
+            raise Fail(2, "%s is not a directory." % opts.root)
+        ctx = Ctx(root, load_config(root), opts)
+        guard_role(ctx)
+        commands = {"go": cmd_go, "status": cmd_status, "recover": cmd_recover, "stop": cmd_stop, "wait": cmd_wait}
+        return commands[opts.mode](ctx)
+    except Fail as exc:
+        return finish(opts, {"mode": opts.mode}, [], exc.code, exc.message)
+    except ConfigError as exc:
+        return finish(opts, {"mode": opts.mode}, [], 2, str(exc))
+    except KeyboardInterrupt:
+        return finish(opts, {"mode": opts.mode}, [], 130, "interrupted; the sessions were not stopped.")
+    except Exception as exc:                                    # an internal error still ends with one clear line
+        import traceback
+        traceback.print_exc()
+        return finish(opts, {"mode": opts.mode}, [], 1, "internal error: %s" % exc)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,808 @@
+#!/usr/bin/env python3.12
+"""rsearch-search: the search records of one rsearch project. No model. Each record is one JSON file under
+PROJECT/.rsearch, so agents that run in parallel never share a writer.
+
+  rsearch-search init ROOT [--objective TEXT]   create the missing goal files from the templates. Locks and
+                                                starts nothing
+  rsearch-search context ROOT                   where things are, the latest advice, the recent batches and results,
+                                                and how often each option of the search space was tried
+  rsearch-search advice ROOT --file FILE [--summary TEXT]
+                                                (advisor) publish one version of the advice. A version never changes
+  rsearch-search batch ROOT --hypothesis TEXT [--decision D] [--rationale TEXT] [--candidates PLAN.json]
+                                                open a batch. It keeps the advice, the search specification and the
+                                                locked version of this moment. D is what the batch does with the
+                                                advice: adopted, partial, rejected, none, unreviewed
+  rsearch-search candidate ROOT COPY --batch ID [--candidate NAME] [--hypothesis TEXT] [--parameters JSON]
+                                                register one more candidate before its work starts
+  rsearch-search score ROOT COPY [--batch ID] [--candidate NAME] [--hypothesis TEXT] [--parameters JSON]
+                                                run the locked checks of the batch inside COPY and record every KR.
+                                                The status of the project itself does not change
+  rsearch-search candidates ROOT [--batch ID] [--json]
+  rsearch-search batch-complete ROOT ID         close a batch. The result names the candidates that have no finished
+                                                evaluation, and says when the code maintenance is due
+  rsearch-search lesson ROOT --title T --rule R --kind success|failure --evidence REF [--evidence REF]
+  rsearch-search lessons ROOT
+  rsearch-search maintenance-complete ROOT --note TEXT [--evidence REF]
+  rsearch-search trash ROOT PATH [PATH ...] --reason TEXT [--evidence REF]
+                                                move paths into the trash directory of the configuration. Nothing
+                                                is deleted
+
+Records: advice/<id>.json with latest.json, batches/<id>.json, candidates/<id>.json,
+candidate-evidence/<candidate>/<evaluation>.json, lessons/<id>.json, maintenance.json. ADVISOR.md and LESSONS.md
+are views of them. Every command prints one JSON object (candidates and lessons print text). score ends with 0
+when the evaluation ran to its end, also when KRs are not met, and with 1 when it failed or timed out. A batch
+needs a locked goal: it keeps the locked version.
+"""
+import argparse, errno, fcntl, hashlib, json, os, re, secrets, signal, subprocess, sys, time, unicodedata
+from contextlib import contextmanager
+
+BIN = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, BIN)
+from rsearch_lib import (SKILL, SPEC_NAMES, ConfigError, SpecError, control_dir, copies_dir, document,  # noqa: E402
+                         gate, load_config, metadata_dir, record_dir, run_id, validate_spec,
+                         write_text_atomic as write_text)
+
+DECISIONS = ("adopted", "partial", "rejected", "none", "unreviewed")
+ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
+OBJECTIVE_HINT = "<One sentence: for whom, what, and to what level. Do not say how.>"
+
+
+class Refused(Exception):
+    """What the caller asked for cannot be done. The text is one line for stderr."""
+
+
+# ---------------------------------------------------------------------------------------------------- records
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def new_id(prefix):
+    return "%s-%s-%s" % (prefix, time.strftime("%Y%m%dT%H%M%S", time.gmtime()), secrets.token_hex(4))
+
+
+def safe_id(value, what):
+    if not isinstance(value, str) or not ID.match(value):
+        raise Refused("%s %r: use letters, digits, '.', '_' and '-' (at most 80 characters)" % (what, value))
+    return value
+
+
+def project(root):
+    root = os.path.realpath(root)
+    if not os.path.isdir(root):
+        raise Refused("%s is not a directory" % root)
+    return root
+
+
+def record_path(root, kind, *ids):
+    return os.path.join(record_dir(root, kind), *[safe_id(i, "id") for i in ids]) + ".json"
+
+
+def read_json(path, settle=False):
+    """A record, or None. settle: another process may be creating it at this moment."""
+    for _ in range(100 if settle else 1):
+        try:
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError):
+            pass
+        if settle:
+            time.sleep(0.005)
+    return None
+
+
+def write_json(path, data):
+    """Replace a record. A reader sees the old file or the new one, never a part."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(3))
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def create_json(path, data):
+    """Create a record that must not exist yet: of several creators exactly one wins (FileExistsError for the rest)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+
+
+def create_with_new_id(root, kind, prefix, body, *parents):
+    for _ in range(50):
+        body["id"] = new_id(prefix)
+        try:
+            create_json(record_path(root, kind, *parents, body["id"]), body)
+            return body
+        except FileExistsError:
+            continue
+    raise Refused("could not make a new %s id" % prefix)
+
+
+def records(directory):
+    try:
+        names = sorted(os.listdir(directory))
+    except OSError:
+        return []
+    found = (read_json(os.path.join(directory, n)) for n in names if n.endswith(".json") and not n.startswith("."))
+    return [r for r in found if r]
+
+
+@contextmanager
+def locked(path):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".lock", "a+") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
+
+def references(values, need=False):
+    refs = list(dict.fromkeys(" ".join(str(v).split()) for v in values or [] if str(v).strip()))
+    if need and not refs:
+        raise Refused("at least one --evidence is needed: a candidate, a batch or the path of a file with the proof")
+    return refs
+
+
+# ----------------------------------------------------------------------------------------------------- advice
+
+def publish_advice(root, text, summary=""):
+    """One version of the advice. The same text is the same version. ADVISOR.md shows the latest one."""
+    if os.environ.get("RSEARCH_ROLE") == "worker":
+        raise Refused("the working session cannot publish advice; the advisor does")
+    root = project(root)
+    digest = hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+    path = record_path(root, "advice", "a-" + digest[:32])
+    record = {"schema_version": 1, "id": "a-" + digest[:32], "hash": digest, "summary": summary, "text": text,
+              "created_at": now()}
+    try:
+        create_json(path, record)
+    except FileExistsError:
+        record = read_json(path, settle=True)
+        if not record or record.get("hash") != digest:
+            raise Refused("%s exists and is not this advice" % path)
+    write_json(os.path.join(record_dir(root, "advice"), "latest.json"),
+               {"id": record["id"], "hash": digest, "summary": record.get("summary", ""), "updated_at": now()})
+    write_text(document(root, "ADVISOR.md"), text)
+    return record
+
+
+def latest_advice(root):
+    pointer = read_json(os.path.join(record_dir(root, "advice"), "latest.json")) or {}
+    if not ID.match(str(pointer.get("id") or "")):
+        return None
+    return read_json(record_path(root, "advice", pointer["id"]))
+
+
+# ---------------------------------------------------------------------------------------------------- batches
+
+def spec_snapshot(root):
+    """The specification that holds now: the frozen one of the locked version. Before the first lock: the
+    project's draft."""
+    gdir = gate(root)[0]
+    for directory in [gdir or metadata_dir(root)]:
+        for name in SPEC_NAMES[::-1]:
+            path = os.path.join(directory, name)
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    raw = f.read(4 << 20)
+                return {"path": path, "hash": hashlib.sha256(raw).hexdigest(), "text": raw.decode("utf-8", "replace"),
+                        "frozen": directory == gdir}
+    return None
+
+
+def spec_of(snapshot):
+    """The specification of a snapshot (spec_snapshot, or the one that a batch keeps), parsed. None: there is none."""
+    text = (snapshot or {}).get("text")
+    if not isinstance(text, str):
+        return None
+    try:
+        try:
+            data = json.loads(text)
+        except ValueError:
+            import yaml
+            data = yaml.safe_load(text)
+        return validate_spec(data)
+    except Exception:                   # a snapshot that cannot be read gives no ranking and no coverage; nothing fails
+        return None
+
+
+def create_batch(root, hypothesis, decision="unreviewed", rationale="", unbatched=False):
+    root = project(root)
+    if decision not in DECISIONS:
+        raise Refused("decision %r: use one of %s" % (decision, ", ".join(DECISIONS)))
+    advice = latest_advice(root)
+    if advice is None and decision in ("adopted", "partial", "rejected"):
+        raise Refused("decision %r needs an advice, and none was published yet: use 'none'" % decision)
+    gdir, version = gate(root)
+    if not gdir:
+        raise Refused("nothing is locked for %s: a batch keeps the locked version. Lock the goal first (okr-check lock)" % root)
+    spec = spec_snapshot(root)
+    return create_with_new_id(root, "batches", "b", {
+        "schema_version": 1, "id": None, "created_at": now(), "status": "open", "hypothesis": hypothesis,
+        "advice_id": advice["id"] if advice else None, "advice_decision": decision, "rationale": rationale,
+        "search_spec_hash": spec["hash"] if spec else None, "gate_version": version, "gate": gdir,
+        "unbatched": bool(unbatched), "completed_at": None, "search_spec": spec,
+        "advice": {k: advice.get(k) for k in ("id", "hash", "summary", "created_at", "text")} if advice else None})
+
+
+def get_batch(root, batch_id):
+    batch = read_json(record_path(root, "batches", batch_id), settle=True)
+    if not batch:
+        raise Refused("batch %s does not exist" % batch_id)
+    return batch
+
+
+def complete_batch(root, batch_id):
+    """Close a batch. What was registered and has no finished evaluation is named, not hidden."""
+    root = project(root)
+    path = record_path(root, "batches", batch_id)
+    with locked(path):
+        batch = get_batch(root, batch_id)
+        if batch.get("status") != "completed":
+            members = [c for c in records(record_dir(root, "candidates")) if c.get("batch_id") == batch_id]
+            evaluations = {c["id"]: evaluations_of(root, c["id"]) for c in members}
+            batch.update({
+                "status": "completed", "completed_at": now(),
+                "unscored_candidates": [c for c, es in evaluations.items() if not scored(es)],
+                "unfinished_evaluations": [e["id"] for es in evaluations.values() for e in es if e["status"] == "running"]})
+            write_json(path, batch)
+    return batch
+
+
+# ------------------------------------------------------------------------------------------------- candidates
+
+def register(root, copy, batch_id=None, candidate=None, hypothesis="", parameters=None):
+    """-> (the candidate, its batch). A candidate with a name can come again (a retry): it keeps its copy and its
+    batch. Without a batch, a score gets a batch of its own."""
+    root, copy = project(root), os.path.realpath(copy)
+    path = record_path(root, "candidates", candidate) if candidate is not None else None
+    known = read_json(path, settle=True) if path else None
+    if batch_id is not None:
+        batch = get_batch(root, batch_id)
+    elif known:
+        batch = get_batch(root, known.get("batch_id"))
+    else:
+        batch = create_batch(root, hypothesis or "a score without a batch", unbatched=True)
+    if batch.get("status") != "open":
+        raise Refused("batch %s is %s: open a new batch for new work" % (batch["id"], batch.get("status")))
+    body = {"schema_version": 1, "id": candidate, "created_at": now(), "batch_id": batch["id"],
+            "hypothesis": hypothesis or batch.get("hypothesis", ""), "parameters": parameters, "copy": copy,
+            "advice_id": batch.get("advice_id"), "advice_decision": batch.get("advice_decision"),
+            "search_spec_hash": batch.get("search_spec_hash"), "gate_version": batch.get("gate_version"),
+            "gate": batch.get("gate")}
+    if path is None:
+        return create_with_new_id(root, "candidates", "c", body), batch
+    try:
+        create_json(path, body)
+    except FileExistsError:
+        body = read_json(path, settle=True)
+        if not body:
+            raise Refused("candidate %s exists and cannot be read" % candidate)
+        if body.get("copy") != copy or body.get("batch_id") != batch["id"]:
+            raise Refused("candidate %s is the copy %s in batch %s. A retry keeps both; another copy needs another name"
+                          % (candidate, body.get("copy"), body.get("batch_id")))
+    return body, batch
+
+
+ENDED = {"signal": 0, "process": None}
+
+
+def end_checks(process, sig):
+    """Signal the gate that runs the checks of a score. On SIGTERM it ends the check commands that it started."""
+    if process is not None and process.poll() is None:
+        try:
+            os.killpg(process.pid, sig)
+        except OSError:
+            pass
+
+
+def on_signal(signum, frame):
+    """The score command is told to end: the checks end with it, and the evaluation is recorded as failed."""
+    ENDED["signal"] = signum
+    end_checks(ENDED["process"], signal.SIGTERM)
+
+
+def last_json(text):
+    """The JSON object that a command printed: its whole output, or its last line."""
+    for piece in (text.strip(), (text.strip().splitlines() or [""])[-1]):
+        try:
+            data = json.loads(piece)
+            if isinstance(data, dict):
+                return data
+        except ValueError:
+            pass
+    return None
+
+
+def evaluate(root, copy, batch_id=None, candidate=None, hypothesis="", parameters=None):
+    """Run the locked checks of the candidate's batch inside its copy. The outcome is recorded whatever it is:
+    completed (also when KRs are not met), failed, timeout. Every attempt is a record of its own."""
+    record, batch = register(root, copy, batch_id, candidate, hypothesis, parameters)
+    root, version = project(root), batch.get("gate_version")
+    pinned = version if type(version) is int and version > 0 else None
+    command = [os.environ.get("RSEARCH_OKR_CHECK") or os.path.join(BIN, "okr-check"), "score", root, record["copy"],
+               "--json"] + (["--gate-version", str(pinned)] if pinned else [])
+    ev = create_with_new_id(root, "candidate-evidence", "e", {
+        "schema_version": 1, "id": None, "candidate_id": record["id"], "batch_id": batch["id"], "started_at": now(),
+        "finished_at": None, "status": "running", "error": "", "exit_code": None, "command": command,
+        "run_dir": root, "copy": record["copy"], "gate": batch.get("gate"), "gate_version": version,
+        "advice_id": batch.get("advice_id"), "advice_decision": batch.get("advice_decision"),
+        "search_spec_hash": batch.get("search_spec_hash"), "rows": [], "met": None, "total": None,
+        "evaluation_seconds": None}, record["id"])
+    path = record_path(root, "candidate-evidence", record["id"], ev["id"])
+    try:
+        limit = float(os.environ.get("RSEARCH_EVALUATE_TIMEOUT") or 1800)
+    except ValueError:
+        limit = 1800.0
+    started, out, err, code, problem = time.monotonic(), "", "", None, ""
+    if not os.path.isdir(record["copy"]):
+        problem = "the copy %s is not a directory" % record["copy"]
+    elif not ENDED["signal"]:
+        try:
+            p = ENDED["process"] = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                                    stderr=subprocess.PIPE, start_new_session=True)
+            try:
+                raw_out, raw_err = p.communicate(timeout=limit)
+            except subprocess.TimeoutExpired:
+                end_checks(p, signal.SIGTERM)       # the gate then ends the check commands that it started
+                try:
+                    raw_out, raw_err = p.communicate(timeout=10)
+                except subprocess.TimeoutExpired:
+                    end_checks(p, signal.SIGKILL)
+                    raw_out, raw_err = p.communicate()
+                ev["status"], problem = "timeout", "the checks did not end in %.0f seconds" % limit
+            out, err, code = raw_out.decode("utf-8", "replace"), raw_err.decode("utf-8", "replace"), p.returncode
+        except OSError as exc:
+            problem = "the checks could not start: %s" % exc
+    if ENDED["signal"]:
+        problem = "the score command was ended by signal %d" % ENDED["signal"]
+    data = None if problem else last_json(out)
+    if not problem:
+        if code != 0:
+            problem = "the checks ended with exit code %s: %s" % (code, " ".join(err.split())[-1200:])
+        elif data is None or not isinstance(data.get("rows"), list) or any(not isinstance(r, dict) for r in data["rows"]):
+            problem = "the checks printed no result (a JSON object with rows)"
+        elif data.get("schema_version", 1) != 1:
+            problem = "the checks printed schema_version %r; this command reads 1" % data.get("schema_version")
+        elif pinned and data.get("gate_version") != pinned:
+            problem = "the checks used gate version %r; the batch needs %d" % (data.get("gate_version"), pinned)
+    if problem:
+        ev.update({"status": "timeout" if ev["status"] == "timeout" else "failed", "error": problem,
+                   "stdout_tail": out[-4000:], "stderr_tail": err[-2000:]})
+    else:
+        rows = [{"id": str(r.get("id", "")), "title": str(r.get("title", "")), "check": str(r.get("check", "")),
+                 "target": str(r.get("target") or ""), "value": r.get("value"), "met": bool(r.get("met")),
+                 "evidence": str(r.get("evidence", ""))} for r in data["rows"]]
+        ev.update({"status": "completed", "rows": rows, "met": sum(r["met"] for r in rows), "total": len(rows)})
+    ev.update({"exit_code": code, "finished_at": now(), "evaluation_seconds": round(time.monotonic() - started, 3)})
+    write_json(path, ev)
+    return dict(ev, record=path, candidate_record=record_path(root, "candidates", record["id"]))
+
+
+def scored(evaluations):
+    """Has one of these evaluations run to its end? One that failed or timed out gave no score."""
+    return any(e["status"] == "completed" for e in evaluations)
+
+
+def evaluations_of(root, candidate_id):
+    """The evaluations of a candidate, newest first, without the raw output of the checks."""
+    found = [{"id": e.get("id"), "status": e.get("status"), "met": e.get("met"), "total": e.get("total"),
+              "started_at": e.get("started_at"), "finished_at": e.get("finished_at"),
+              "evaluation_seconds": e.get("evaluation_seconds"), "gate_version": e.get("gate_version"),
+              "search_spec_hash": e.get("search_spec_hash"), "error": e.get("error") or "",
+              "metrics": [{k: r.get(k) for k in ("id", "value", "target", "met")}
+                          for r in e.get("rows") or [] if isinstance(r, dict)]}
+             for e in records(os.path.join(record_dir(root, "candidate-evidence"), candidate_id))]
+    return sorted(found, key=lambda e: (e["started_at"] or "", e["id"] or ""), reverse=True)
+
+
+def rank(spec, evaluation):
+    """-> (sort key, main KR, its value). Higher is better: first every other KR (the guards) met, then the main
+    metric in the direction of the objective. Without a specification: the number of KRs that are met."""
+    fallback = (evaluation.get("met") or 0, evaluation.get("finished_at") or "")
+    if not spec:
+        return (0, 0, float("-inf")) + fallback, None, None
+    primary = spec["evaluation"]["primary_kr"]
+    guards = [bool(m["met"]) for m in evaluation["metrics"] if m["id"] != primary]
+    try:
+        value = float(next(m["value"] for m in evaluation["metrics"] if m["id"] == primary))
+        if value != value or value in (float("inf"), float("-inf")):
+            raise ValueError(value)
+    except (StopIteration, TypeError, ValueError):          # the main check gave no number: it ranks last among equals
+        return (int(all(guards)), sum(guards), float("-inf")) + fallback, None, None
+    sign = -1 if "minimize" in spec["objective"] else 1
+    return (int(all(guards)), sum(guards), sign * value) + fallback, primary, value
+
+
+def list_candidates(root, batch_id=None):
+    """Every candidate with its evaluations. The best one is named for each scope: the same locked version and the
+    same search specification. Values of different scopes are never compared."""
+    root = project(root)
+    if batch_id is not None:
+        get_batch(root, batch_id)
+    candidates, scopes, specs = [], {}, {}
+    for record in records(record_dir(root, "candidates")):
+        if batch_id is not None and record.get("batch_id") != batch_id:
+            continue
+        evaluations = evaluations_of(root, record.get("id") or "")
+        candidates.append(dict(record, evaluations=evaluations, latest=evaluations[0] if evaluations else None))
+        batch = record.get("batch_id")
+        if batch not in specs:
+            kept = read_json(record_path(root, "batches", batch)) if ID.match(str(batch)) else None
+            specs[batch] = spec_of((kept or {}).get("search_spec"))
+        for evaluation in evaluations:
+            if evaluation["status"] != "completed":
+                continue
+            key = (evaluation["gate_version"], evaluation["search_spec_hash"])
+            scope = scopes.setdefault(key, {"gate_version": key[0], "search_spec_hash": key[1], "evaluations": 0,
+                                            "best": None, "_key": None})
+            scope["evaluations"] += 1
+            order, primary, value = rank(specs[batch], evaluation)
+            if scope["_key"] is None or order > scope["_key"]:
+                scope["_key"] = order
+                scope["best"] = {"candidate_id": record["id"], "evaluation_id": evaluation["id"],
+                                 "met": evaluation["met"], "total": evaluation["total"], "primary_kr": primary,
+                                 "primary_value": value, "finished_at": evaluation["finished_at"]}
+    candidates.sort(key=lambda c: (c.get("created_at") or "", c.get("id") or ""), reverse=True)
+    ordered = sorted(scopes.values(), key=lambda s: (s["gate_version"] if isinstance(s["gate_version"], int) else -1,
+                                                     s["search_spec_hash"] or ""))
+    return {"root": root, "batch_id": batch_id, "candidates": candidates,
+            "scopes": [{k: v for k, v in s.items() if k != "_key"} for s in ordered]}
+
+
+def coverage(spec, candidates):
+    """How many candidates tried each option of the search space. A candidate counts for an option when its
+    parameters name it: {"<dimension>": "<option>"}. What is not in the specification counts as "(other)"."""
+    table = {}
+    for dimension, options in spec["search_space"].items():
+        counts, other = {o: 0 for o in options}, 0
+        for candidate in candidates:
+            parameters = candidate.get("parameters")
+            value = parameters.get(dimension) if isinstance(parameters, dict) else None
+            for item in (value if isinstance(value, list) else [] if value is None else [value]):
+                item = " ".join(str(item).split())
+                if item in counts:
+                    counts[item] += 1
+                else:
+                    other += 1
+        table[dimension] = dict(counts, **({"(other)": other} if other else {}))
+    return table
+
+
+def context(root):
+    """What an agent needs before it plans the next batch, in one object."""
+    root = project(root)
+    listing, snapshot, advice = list_candidates(root), spec_snapshot(root), latest_advice(root)
+    gate_dir, gate_version = gate(root)
+    spec = spec_of(snapshot)
+    by_batch = {}
+    for candidate in listing["candidates"]:
+        by_batch.setdefault(candidate.get("batch_id"), []).append(candidate)
+    batches = sorted(records(record_dir(root, "batches")), key=lambda b: (b.get("created_at") or "", b.get("id") or ""),
+                     reverse=True)
+    recent = sorted((dict(e, candidate_id=c["id"]) for c in listing["candidates"] for e in c["evaluations"]),
+                    key=lambda e: (e["started_at"] or "", e["id"] or ""), reverse=True)
+    return {
+        "root": root, "metadata_dir": metadata_dir(root), "copies_dir": copies_dir(root),
+        "gate": gate_dir, "gate_version": gate_version,
+        "search_spec": dict({"path": snapshot["path"], "hash": snapshot["hash"], "frozen": snapshot["frozen"]},
+                            **(spec or {})) if snapshot else None,
+        "coverage": coverage(spec, listing["candidates"]) if spec else None,
+        "latest_advice": {"id": advice["id"], "summary": advice.get("summary", ""), "created_at": advice.get("created_at"),
+                          "record": record_path(root, "advice", advice["id"])} if advice else None,
+        "advisor_document": document(root, "ADVISOR.md"),
+        "batch_count": len(batches), "candidate_count": len(listing["candidates"]),
+        "batches": [{"id": b.get("id"), "status": b.get("status"), "hypothesis": b.get("hypothesis"),
+                     "advice_id": b.get("advice_id"), "advice_decision": b.get("advice_decision"),
+                     "gate_version": b.get("gate_version"), "created_at": b.get("created_at"),
+                     "candidates": len(by_batch.get(b.get("id"), [])),
+                     "unscored": [c["id"] for c in by_batch.get(b.get("id"), []) if not scored(c["evaluations"])]}
+                    for b in batches[:10]],
+        "recent_results": recent[:10], "scopes": listing["scopes"], "maintenance": maintenance(root),
+        "lessons": os.path.join(control_dir(root), "LESSONS.md")}
+
+
+# ---------------------------------------------------------------------------------------------------- lessons
+
+def add_lesson(root, title, rule, kind, evidence):
+    """One reusable finding with its proof. The same kind, title and rule is the same lesson: its proofs are
+    joined and it counts one more observation."""
+    root = project(root)
+    if kind not in ("success", "failure"):
+        raise Refused("kind %r: use success or failure" % kind)
+    title, rule, refs = " ".join(str(title).split()), " ".join(str(rule).split()), references(evidence, need=True)
+    if not title or not rule:
+        raise Refused("a lesson needs a title and a rule")
+
+    def norm(text):
+        return " ".join(unicodedata.normalize("NFKC", text).split()).lower()
+    lesson_id = hashlib.sha256("\x00".join((kind, norm(title), norm(rule))).encode("utf-8")).hexdigest()[:20]
+    path = record_path(root, "lessons", lesson_id)
+    with locked(path):
+        old = read_json(path)
+        if old:
+            record = dict(old, evidence=references(list(old.get("evidence") or []) + refs),
+                          observations=int(old.get("observations") or 1) + 1, updated_at=now())
+        else:
+            record = {"schema_version": 1, "id": lesson_id, "kind": kind, "title": title, "rule": rule,
+                      "evidence": refs, "observations": 1, "created_at": now(), "updated_at": now()}
+        write_json(path, record)
+    render_lessons(root)
+    return dict(record, is_new=not old)
+
+
+def render_lessons(root):
+    """Write PROJECT/.rsearch/LESSONS.md from the lesson records: the newest first, at most 60 of each kind."""
+    root = project(root)
+    found = sorted(records(record_dir(root, "lessons")), key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+    lines = ["# LESSONS", "", "Reusable lessons and failure notes. Generated by `rsearch-search lesson`; do not edit by hand. Every item has evidence.", ""]
+    for kind, heading in (("failure", "Failure notes"), ("success", "Reusable practice")):
+        group = [r for r in found if r.get("kind") == kind]
+        lines.append("## %s (%d)" % (heading, len(group)))
+        for r in group[:60]:
+            refs = [str(x) for x in r.get("evidence") or []]
+            lines.append("- **%s**: %s (evidence: %s%s; seen %s times)" % (
+                r.get("title"), r.get("rule"), "; ".join("`%s`" % x.replace("`", "'") for x in refs[:3]),
+                " and %d more" % len(refs) if len(refs) > 3 else "", r.get("observations", 1)))
+        if len(group) > 60:
+            lines.append("- %d older records are in the lessons/ directory." % (len(group) - 60))
+        lines.append("")
+    text = "\n".join(lines)
+    with locked(os.path.join(record_dir(root, "lessons"), "render")):
+        write_text(os.path.join(control_dir(root), "LESSONS.md"), text)
+    return text
+
+
+# ------------------------------------------------------------------------------------------------ maintenance
+
+def maintenance(root):
+    """Code maintenance is due after every N completed batches (maintenance.every_batches of the search
+    specification, default 5, 0 = never). The work itself is one candidate of the working session."""
+    spec = spec_of(spec_snapshot(root))
+    every = spec["maintenance"]["every_batches"] if spec else 5
+    completed = sum(1 for b in records(record_dir(root, "batches")) if b.get("status") == "completed")
+    base = (read_json(os.path.join(control_dir(root), "maintenance.json")) or {}).get("completed_batches")
+    since = completed - (base if type(base) is int and 0 <= base <= completed else 0)
+    return {"due": every > 0 and since >= every, "batches_since_last": since, "every_batches": every}
+
+
+def maintenance_complete(root, note, evidence):
+    root = project(root)
+    note = " ".join(str(note).split())
+    if not note:
+        raise Refused("say in --note what was cleaned or restructured, or why nothing was needed")
+    path = os.path.join(control_dir(root), "maintenance.json")
+    with locked(path):
+        old = read_json(path) or {}
+        completed = sum(1 for b in records(record_dir(root, "batches")) if b.get("status") == "completed")
+        history = [h for h in old.get("history") or [] if isinstance(h, dict)][-49:]
+        entry = {"at": now(), "note": note, "evidence": references(evidence), "completed_batches": completed}
+        write_json(path, {"schema_version": 1, "completed_batches": completed, "history": history + [entry]})
+    return dict(entry, maintenance=maintenance(root))
+
+
+# ------------------------------------------------------------------------------------------------------ trash
+
+def trash(root, paths, reason, evidence):
+    """Move paths into <trash_dir>/rsearch-<project id>/<date>/. Nothing is deleted and nothing is replaced.
+    Allowed: a path inside the project that is not part of its goal or records, and the copy of a candidate."""
+    root = project(root)
+    reason = " ".join(str(reason).split())
+    if not reason:
+        raise Refused("--reason is needed")
+    home = os.path.join(load_config(root)["trash_dir"], "rsearch-" + run_id(root))
+    if os.path.commonpath([root, os.path.realpath(home)]) == root:
+        raise Refused("the trash directory %s is inside the project" % home)
+    copies = {}
+    for c in records(record_dir(root, "candidates")):
+        copies.setdefault(c.get("copy"), []).append(c)
+    kept = (".git", ".rsearch", ".claude")
+    if metadata_dir(root) == root:                              # the older layout: the goal documents are at the root
+        kept += ("OKR.md", "okr", "STATUS.md", "ADVISOR.md", "JOURNAL.md") + SPEC_NAMES
+    targets = []
+    for item in paths:
+        target = os.path.normpath(os.path.join(root, item))
+        target = os.path.join(os.path.realpath(os.path.dirname(target)), os.path.basename(target))
+        if not os.path.lexists(target):
+            raise Refused("%s does not exist" % target)
+        candidates = copies.get(os.path.realpath(target), [])
+        if os.path.commonpath([root, target]) == root:
+            if target == root or os.path.relpath(target, root).split(os.sep)[0] in kept:
+                raise Refused("%s belongs to the project's goal or records; it stays" % target)
+        elif os.path.commonpath([root, os.path.realpath(target)]) == os.path.realpath(target):
+            raise Refused("%s contains the project; it stays" % target)
+        elif not candidates:
+            raise Refused("%s is outside the project and is not the copy of a candidate" % target)
+        recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
+        for c in candidates:
+            if any(e["status"] == "running" and (e["started_at"] or "") > recent for e in evaluations_of(root, c["id"])):
+                raise Refused("an evaluation of candidate %s is still running in %s" % (c["id"], target))
+        if os.path.isdir(target) and os.path.isfile(os.path.join(target, ".git")):
+            raise Refused("%s is a linked git worktree: run `git worktree move` for it (same file system), or move it "
+                          "and then run `git worktree repair <new path>` in the main repository" % target)
+        if target not in targets:
+            targets.append(target)
+    day, moved = os.path.join(home, time.strftime("%Y%m%d")), []
+    os.makedirs(day, exist_ok=True)
+    for target in targets:
+        destination = os.path.join(day, "%s-%s-%s" % (time.strftime("%H%M%S"), secrets.token_hex(3), os.path.basename(target)))
+        try:
+            os.rename(target, destination)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise Refused("cannot move %s: %s" % (target, exc))
+            done = subprocess.run(["mv", "--", target, destination], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT)
+            if done.returncode:
+                raise Refused("cannot move %s: %s" % (target, " ".join(done.stdout.decode("utf-8", "replace").split())[-300:]))
+        moved.append({"from": target, "to": destination})
+        with open(os.path.join(home, "manifest.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps({"at": now(), "from": target, "to": destination, "reason": reason,
+                                "evidence": references(evidence)}, ensure_ascii=False) + "\n")
+    return {"trash_dir": home, "manifest": os.path.join(home, "manifest.jsonl"), "moved": moved, "reason": reason}
+
+
+# ------------------------------------------------------------------------------------------------------- init
+
+def init(root, objective=None):
+    """Create the goal files that are missing: .rsearch/OKR.md, search.yaml, okr/ and .gitignore. A project with a
+    root-level OKR.md keeps that layout. Nothing existing is changed; nothing is locked or started."""
+    root = os.path.realpath(root)
+    control, created = control_dir(root), []
+    if os.path.islink(control):
+        raise Refused("%s is a link; the project's records must be a real directory" % control)
+    older = metadata_dir(root) == root
+
+    def create(path, text):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            with open(path, "x", encoding="utf-8") as f:
+                f.write(text)
+            created.append(path)
+        except FileExistsError:
+            pass
+
+    def template(name):
+        with open(os.path.join(SKILL, "template", name), encoding="utf-8") as f:
+            return f.read()
+    if not older:
+        text = " ".join(str(objective or "").split())
+        create(os.path.join(control, "OKR.md"), template("OKR.md").replace(OBJECTIVE_HINT, text or OBJECTIVE_HINT, 1))
+        if not any(os.path.isfile(os.path.join(control, name)) for name in SPEC_NAMES):
+            create(os.path.join(control, "search.yaml"), template("search.yaml").replace(
+                'description: ""', "description: " + json.dumps(text, ensure_ascii=False), 1))
+        os.makedirs(os.path.join(control, "okr"), exist_ok=True)
+    create(os.path.join(control, ".gitignore"), "state/\nruntime/\nevidence/\ncandidate-evidence/\ncandidates/\n"
+                                                "batches/\nadvice/\n*.lock\n*.tmp*\n")
+    return {"root": root, "metadata_dir": metadata_dir(root), "created": created, "older_layout": older,
+            "next": "Write the real goal into OKR.md and search.yaml, put the check scripts into okr/, then: "
+                    "okr-check try, okr-check lock, rsearch-run --go."}
+
+
+# -------------------------------------------------------------------------------------------------------- CLI
+
+def json_argument(text, what):
+    if text is None:
+        return None
+    try:
+        return json.loads(text)
+    except ValueError as exc:
+        raise Refused("%s is not JSON: %s" % (what, exc))
+
+
+def cmd_batch(a):
+    plan = []
+    if a.candidates:
+        with open(a.candidates, encoding="utf-8") as f:
+            plan = json_argument(f.read(), a.candidates)
+        if not isinstance(plan, list) or len(plan) > 1024 or any(
+                not isinstance(c, dict) or not isinstance(c.get("copy"), str) or not c["copy"].strip() for c in plan):
+            raise Refused("the plan is a JSON list (at most 1024) of {copy, id, hypothesis, parameters}; every "
+                          "candidate needs the path of its own copy")
+    with locked(os.path.join(control_dir(project(a.root)), "batch-plan")):      # a plan that loses a name opens no batch
+        names = [safe_id(c["id"], "candidate id") for c in plan if c.get("id") is not None]
+        taken = [n for n in names if names.count(n) > 1 or os.path.exists(record_path(a.root, "candidates", n))]
+        if taken:
+            raise Refused("candidate ids that are already used: %s" % ", ".join(sorted(set(taken))))
+        batch = create_batch(a.root, a.hypothesis, a.decision, a.rationale)
+        candidates = [register(a.root, c["copy"], batch["id"], c.get("id"), c.get("hypothesis") or "", c.get("parameters"))[0]
+                      for c in plan]
+    return {"id": batch["id"], "batch": batch, "advice": batch.get("advice"), "candidates": candidates}
+
+
+def cmd_score(a):
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(signum, on_signal)
+    result = evaluate(a.root, a.copy, a.batch, a.candidate, a.hypothesis, json_argument(a.parameters, "--parameters"))
+    print(json.dumps(result, ensure_ascii=False))
+    return 128 + ENDED["signal"] if ENDED["signal"] else (0 if result["status"] == "completed" else 1)
+
+
+def cmd_advice(a):
+    with (sys.stdin.buffer if a.file == "-" else open(a.file, "rb")) as f:
+        raw = f.read((4 << 20) + 1)
+    if len(raw) > 4 << 20:
+        raise Refused("the advice is larger than 4 MB")
+    record = publish_advice(a.root, raw.decode("utf-8", "replace"), a.summary)
+    return {"id": record["id"], "summary": record.get("summary", ""), "hash": record["hash"],
+            "path": document(project(a.root), "ADVISOR.md"), "record": record_path(project(a.root), "advice", record["id"])}
+
+
+def cmd_candidates(a):
+    data = list_candidates(a.root, a.batch)
+    if a.json:
+        return data
+    lines = ["ID\tSTATUS\tMET\tBATCH\tHYPOTHESIS"]
+    for c in data["candidates"]:
+        latest = c["latest"] or {}
+        lines.append("%s\t%s\t%s\t%s\t%s" % (
+            c.get("id"), latest.get("status") or "no score",
+            "-" if latest.get("met") is None else "%s/%s" % (latest["met"], latest["total"]),
+            c.get("batch_id"), " ".join(str(c.get("hypothesis") or "").split())))
+    lines += ["best of gate %s, spec %s: %s (%s/%s%s)" % (
+        s["gate_version"], (s["search_spec_hash"] or "-")[:12], s["best"]["candidate_id"], s["best"]["met"],
+        s["best"]["total"], ", %s = %s" % (s["best"]["primary_kr"], s["best"]["primary_value"])
+        if s["best"]["primary_kr"] else "") for s in data["scopes"]]
+    print("\n".join(lines) if data["candidates"] else "(no candidates)")
+    return 0
+
+
+def cmd_lessons(a):
+    print(render_lessons(a.root))
+    return 0
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="rsearch-search", usage="rsearch-search COMMAND ROOT ...", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    def command(name, func, *arguments):
+        p = sub.add_parser(name)
+        p.add_argument("root")
+        for flags, options in arguments:
+            p.add_argument(*flags, **options)
+        p.set_defaults(func=func)
+
+    text, many = {"default": ""}, {"action": "append", "default": []}
+    command("init", lambda a: init(a.root, a.objective), (["--objective"], {}))
+    command("context", lambda a: context(a.root))
+    command("advice", cmd_advice, (["--file"], {"required": True}), (["--summary"], text))
+    command("batch", cmd_batch, (["--hypothesis"], {"required": True}), (["--candidates"], {}),
+            (["--decision"], {"default": "unreviewed", "choices": DECISIONS}), (["--rationale"], text))
+    command("batch-complete", lambda a: (lambda b: {"id": b["id"], "batch": b, "maintenance": maintenance(project(a.root))})(
+        complete_batch(a.root, a.batch)), (["batch"], {}))
+    command("candidate", lambda a: (lambda c: {"id": c["id"], "candidate": c})(register(
+        a.root, a.copy, a.batch, a.candidate, a.hypothesis, json_argument(a.parameters, "--parameters"))[0]),
+        (["copy"], {}), (["--batch"], {"required": True}), (["--candidate"], {}), (["--hypothesis"], text),
+        (["--parameters"], {}))
+    command("score", cmd_score, (["copy"], {}), (["--batch"], {}), (["--candidate"], {}), (["--hypothesis"], text),
+            (["--parameters"], {}))
+    command("candidates", cmd_candidates, (["--batch"], {}), (["--json"], {"action": "store_true"}))
+    command("lesson", lambda a: add_lesson(a.root, a.title, a.rule, a.kind, a.evidence),
+            (["--title"], {"required": True}), (["--rule"], {"required": True}),
+            (["--kind"], {"required": True, "choices": ["success", "failure"]}), (["--evidence"], many))
+    command("lessons", cmd_lessons)
+    command("maintenance-complete", lambda a: maintenance_complete(a.root, a.note, a.evidence),
+            (["--note"], {"required": True}), (["--evidence"], many))
+    command("trash", lambda a: trash(a.root, a.paths, a.reason, a.evidence), (["paths"], {"nargs": "+"}),
+            (["--reason"], {"required": True}), (["--evidence"], many))
+    a = parser.parse_args(argv)
+    try:
+        result = a.func(a)
+    except (Refused, ConfigError, SpecError, OSError) as exc:
+        sys.stderr.write("rsearch-search: %s\n" % exc)
+        return 1
+    if isinstance(result, dict):
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    return result
+
+
+if __name__ == "__main__":
+    sys.exit(main())

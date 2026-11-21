@@ -1,0 +1,114 @@
+#!/usr/bin/env python3.12
+"""wf-trace: how wide the dynamic workflows of the working session really ran. No model, read-only.
+
+  wf-trace DIR [--last N] [--full]
+
+For each of the last N workflows (default 3) of the sessions started in DIR: the script file, the number of
+agents, the average concurrency, and one line for each agent with the head of its result. --full prints whole
+results. "lost" is an agent that wrote nothing for 30 minutes and has no result. It reads the transcripts
+that Claude Code keeps (rsearch_lib.session_logs).
+"""
+import datetime, glob, json, os, sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from rsearch_lib import session_logs  # noqa: E402
+
+
+def ts(s):
+    try:
+        return datetime.datetime.fromisoformat((s or "").replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def span(path):
+    first = last = None
+    model, out = "", {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            t = ts(r.get("timestamp"))
+            if t:
+                first, last = first or t, t
+            m = r.get("message") or {}
+            if r.get("type") == "assistant":
+                model = m.get("model") or model
+                out[m.get("id") or r.get("uuid")] = int((m.get("usage") or {}).get("output_tokens") or 0)
+    return first, last, model, sum(out.values())
+
+
+def main():
+    a = sys.argv[1:]
+    full = "--full" in a
+    if full:
+        a.remove("--full")
+    last_n = 3
+    if "--last" in a:
+        i = a.index("--last")
+        last_n = int(a[i + 1])
+        del a[i:i + 2]
+    if len(a) != 1 or a[0].startswith("-"):
+        sys.exit(__doc__)
+    root = os.path.realpath(a[0])
+    runs = []
+    for base in session_logs(root):
+        for j in glob.glob(os.path.join(base, "*", "subagents", "workflows", "*", "journal.jsonl")):
+            runs.append((os.path.getmtime(j), j))
+    if not runs:
+        print("wf-trace: no workflow of a session started in %s was found." % root)
+        return 0
+    now = datetime.datetime.now().timestamp()
+    for mtime, journal in sorted(runs)[-last_n:]:
+        d = os.path.dirname(journal)
+        wf = os.path.basename(d)
+        session = d.split(os.sep + "subagents" + os.sep)[0]
+        script = glob.glob(os.path.join(session, "workflows", "scripts", "*%s.js" % wf))
+        agents, order = {}, []
+        with open(journal, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                k = r.get("agentId")
+                if r.get("type") == "started":
+                    agents[k] = {"label": r.get("label") or "?", "phase": r.get("phase") or "", "done": False, "result": None}
+                    order.append(k)
+                elif r.get("type") == "result" and k in agents:
+                    agents[k]["done"], agents[k]["result"] = True, r.get("result")
+        spans = []
+        for k in order:
+            p = os.path.join(d, "agent-%s.jsonl" % k)
+            first, last, model, out = span(p) if os.path.exists(p) else (None, None, "", 0)
+            lost = not agents[k]["done"] and (not last or now - last > 1800)     # one evaluation can take 25 minutes
+            agents[k].update(first=first, last=last, model=model, out=out, lost=lost)
+            if first:
+                spans.append((first, now if not (agents[k]["done"] or lost) else last))
+        start = min(s[0] for s in spans) if spans else mtime
+        end = max(s[1] for s in spans) if spans else mtime
+        busy = sum(b - x for x, b in spans)
+        done = sum(1 for k in order if agents[k]["done"])
+        print("=" * 100)
+        lost = sum(1 for k in order if agents[k]["lost"])
+        print("workflow %s  started %s  agents %d (done %d, running %d, lost %d)  wall %.1f min  average concurrency %.1f" % (
+            wf, datetime.datetime.fromtimestamp(start).strftime("%m-%d %H:%M"), len(order), done,
+            len(order) - done - lost, lost, (end - start) / 60, busy / (end - start) if end > start else 0))
+        print("script: %s" % (script[0] if script else "(not found)"))
+        for k in order:
+            g = agents[k]
+            res = g["result"]
+            text = res if isinstance(res, str) else json.dumps(res, ensure_ascii=False)
+            mins = ((now if not (g["done"] or g["lost"]) else g["last"]) - g["first"]) / 60 if g["first"] else 0
+            print("- [%s] %-28s %5.1f min  %6d out  %s%s" % (
+                "done" if g["done"] else ("lost" if g["lost"] else "RUN "), g["label"][:28], mins, g["out"], g["model"],
+                ("  [%s]" % g["phase"]) if g["phase"] else ""))
+            if g["done"]:
+                print("    " + (text if full else text[:300].replace("\n", " ")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
