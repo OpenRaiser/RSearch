@@ -1,10 +1,10 @@
-![蓝色搜索路径穿过层叠的等高线](docs/figures/cover.jpg)
-
 # RSearch
 
-[English](README.md)
+让 Claude Code 围绕一个明确的目标连续做实验。 · [English](README.md)
 
-**让 Claude Code 围绕一个明确的目标连续做实验。** 告诉 rsearch 想达到什么结果，以及哪些条件不能改：
+![蓝色搜索路径穿过层叠的等高线](docs/figures/cover.jpg)
+
+告诉 rsearch 想达到什么结果，以及哪些条件不能改：
 
 ```text
 /rsearch 把 /data/proj 的验证集分数提到至少 80，评测数据不能改。

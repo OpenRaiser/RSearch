@@ -1,10 +1,10 @@
-![Blue search paths across a layered landscape](docs/figures/cover.jpg)
-
 # RSearch
 
-[中文](README_ZH.md)
+Run a series of experiments in Claude Code against a fixed target. · [中文](README_ZH.md)
 
-**Run a series of experiments in Claude Code against a fixed target.** Give rsearch a result to aim for and a constraint to preserve:
+![Blue search paths across a layered landscape](docs/figures/cover.jpg)
+
+Give rsearch a result to aim for and a constraint to preserve:
 
 ```text
 /rsearch Raise the validation score in /data/proj to at least 80 without changing the evaluation data.
