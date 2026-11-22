@@ -1,3 +1,5 @@
+![蓝色搜索路径穿过层叠的等高线](docs/figures/cover.jpg)
+
 # RSearch
 
 [English](README.md)

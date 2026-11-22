@@ -1,3 +1,5 @@
+![Blue search paths across a layered landscape](docs/figures/cover.jpg)
+
 # RSearch
 
 [中文](README_ZH.md)
