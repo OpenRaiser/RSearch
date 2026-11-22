@@ -16,7 +16,9 @@ OKR = os.path.join(BIN, "okr-check")
 BASE = os.environ.get("SEARCH_TEST_ROOT") or tempfile.mkdtemp(prefix="rssearch-tests-")
 os.makedirs(BASE, exist_ok=True)
 sys.path.insert(0, BIN)
+import rsearch_io as io  # noqa: E402
 import rsearch_lib as lib  # noqa: E402
+from rsearch_scores import score_fields, score_summary  # noqa: E402
 
 _loader = importlib.machinery.SourceFileLoader("rsearch_search", CLI)
 search = importlib.util.module_from_spec(importlib.util.spec_from_loader("rsearch_search", _loader))
@@ -283,7 +285,9 @@ class Case(unittest.TestCase):
         self.goal()
         self.ok("score", self.root, self.copy("x", 70), "--candidate", "taken")
         batches = len(os.listdir(os.path.join(self.root, ".rsearch", "batches")))
-        for plan in ([{"copy": self.copy("y", 1)}, {"copy": 3}], [{"copy": "/c", "id": "taken"}],
+        records = lib.record_dir(self.root, "candidates")
+        os.symlink("missing-target", os.path.join(records, "dangling.json"))
+        for plan in ([{"copy": self.copy("y", 1)}, {"copy": 3}], [{"copy": "/c", "id": "dangling"}], [{"copy": "/c", "id": "taken"}],
                      [{"copy": "/c", "id": "same"}, {"copy": "/d", "id": "same"}], [{"copy": "/c", "id": "../x"}], {"copy": "/c"}):
             code, out, err = self.cli("batch", self.root, "--hypothesis", "h", "--candidates", self.plan(*plan) if isinstance(plan, list)
                                       else self.put("plan.json", json.dumps(plan), base=self.top))
@@ -457,10 +461,79 @@ class Case(unittest.TestCase):
         self.assertEqual((best["candidate_id"], best["primary_kr"]), ("both-krs", None))    # then: the most KRs met
         context = self.ok("context", self.root)
         self.assertEqual((context["search_spec"], context["coverage"]), (None, None))
+        self.assertEqual(context["scored_candidates"], 0)
+        self.assertTrue(all(e["check_only"] and not e["score_valid"] for e in context["recent_results"]))
         # a file that someone puts into the project later is not what is locked
         self.put(".rsearch/search.yaml", SPEC)
         self.assertIsNone(self.ok("context", self.root)["search_spec"])
         self.assertIsNone(self.ok("batch", self.root, "--hypothesis", "h2", "--decision", "none")["batch"]["search_spec"])
+
+    def test_only_a_single_measured_primary_counts(self):
+        primary = {"evaluation": {"primary_kr": "KR2"}}
+        guard = {"id": "KR1", "value": 99, "met": True}
+        row = {"id": "KR2", "value": "-3.25", "target": ">= 2", "met": False}
+
+        def fields(rows, **receipt):
+            return score_fields(primary, {"status": "completed", "rows": [guard, *rows], **receipt})
+
+        for raw in ("timeout", "exit 1", "closed", "no number", True, False, None, "NaN", "-inf", "1e400", {}):
+            with self.subTest(raw=raw):
+                self.assertIsNone(lib.finite_number(raw))
+                self.assertFalse(fields([dict(row, value=raw)])["score_valid"])
+        self.assertIsNone(lib.finite_number(10**400))
+        self.assertEqual(fields([row])["primary_value"], -3.25)
+        self.assertEqual(fields([dict(row, value="0")])["primary_value"], 0.0)
+        self.assertFalse(fields([])["score_valid"])
+        self.assertFalse(fields([row, row])["score_valid"])
+        for change in ({"status": "timeout"}, {"status": "running"}, {"exit_code": 7}):
+            self.assertFalse(fields([row], **change)["score_valid"])
+        for target, met in ((">= 2", True), ("", False), (None, "yes"), (None, 1)):
+            self.assertFalse(fields([dict(row, value="pass", target=target, met=met)])["score_valid"])
+
+    def test_a_failed_retry_does_not_erase_a_genuine_boolean_score(self):
+        self.goal(SPEC + "evaluation:\n  primary_kr: KR2\n")
+        copy = self.copy("trial", 0)
+        result = self.ok("score", self.root, copy, "--candidate", "trial")
+        self.assertEqual((result["primary_kr"], result["score_valid"], result["score_error"]), ("KR2", True, ""))
+        self.assertIs(result["primary_value"], True)
+        os.unlink(os.path.join(copy, "guard.txt"))
+        code, retry, _ = self.cli("score", self.root, copy, "--candidate", "trial")
+        self.assertEqual((code, retry["status"], retry["score_valid"], retry["primary_value"]), (1, "completed", False, None))
+        self.assertIn("exit 1", retry["score_error"])
+        listing = self.ok("candidates", self.root, "--json")
+        self.assertEqual((listing["scored_candidates"], listing["scopes"][0]["evaluations"]), (1, 1))
+        self.assertEqual(score_summary(self.root), {"scored_candidates": 1})
+        self.assertEqual(self.ok("batch-complete", self.root, result["batch_id"])["batch"]["unscored_candidates"], [])
+
+    def test_old_receipts_use_their_batch_spec_and_are_not_rewritten(self):
+        self.goal()
+        batch = self.ok("batch", self.root, "--hypothesis", "original primary")["batch"]
+        saved = {}
+        for name, value, version in (("measured", "0", 1), ("closed", "closed", 1), ("wrong-version", 100, 2)):
+            search.register(self.root, self.copy(name, 0), batch["id"], name)
+            receipt = {"id": "old", "status": "completed", "exit_code": 0, "gate_version": version,
+                       "rows": [{"id": "KR1", "value": value, "met": value == "closed"},
+                                {"id": "KR2", "value": "pass", "met": True}]}
+            path = self.put(".rsearch/candidate-evidence/%s/old.json" % name, json.dumps(receipt))
+            saved[path] = self.read(path)
+        batch.update(status="completed", completed_at="2024-01-01", unscored_candidates=[], unfinished_evaluations=["at-close"])
+        path = self.put(".rsearch/batches/%s.json" % batch["id"], json.dumps(batch))
+        saved[path] = self.read(path)
+        draft = self.sh(OKR, "draft", self.root)[1].strip()
+        spec = json.loads(self.read("search.json", base=draft))
+        spec["evaluation"]["primary_kr"] = "KR2"
+        self.put("search.json", json.dumps(spec), base=draft)
+        self.assertEqual(self.sh(OKR, "lock", self.root)[0], 0)
+
+        ctx = self.ok("context", self.root)
+        self.assertEqual((ctx["gate_version"], ctx["scored_candidates"], ctx["search_spec"]["evaluation"]["primary_kr"]), (2, 1, "KR2"))
+        scope, = ctx["scopes"]
+        self.assertEqual((scope["gate_version"], scope["best"]["primary_kr"], scope["best"]["primary_value"]), (1, "KR1", 0))
+        projected = self.ok("batch-complete", self.root, batch["id"])["batch"]
+        self.assertEqual(set(projected["unscored_candidates"]), {"closed", "wrong-version"})
+        self.assertEqual((projected["completed_at"], projected["unfinished_evaluations"]), ("2024-01-01", ["at-close"]))
+        self.assertEqual(score_summary(self.root)["scored_candidates"], 1)
+        self.assertEqual({path: self.read(path) for path in saved}, saved)
 
     def test_ids_cannot_leave_the_record_directories(self):
         self.goal()
@@ -507,6 +580,49 @@ class Case(unittest.TestCase):
         self.assertEqual(json.loads(self.read(".rsearch/maintenance.json"))["history"][0]["note"], "merged two duplicate loaders")
         batch = self.ok("batch", self.root, "--hypothesis", "next", "--decision", "none")["id"]
         self.assertEqual(self.ok("batch-complete", self.root, batch)["maintenance"]["batches_since_last"], 1)
+
+    def test_shared_io_reads_regular_files_and_publishes_only_complete_writes(self):
+        path = self.put("snapshot", "old")
+        pipe = os.path.join(self.root, "pipe")
+        os.mkfifo(pipe)
+        for special in (pipe, self.root, path + ".missing"):
+            self.assertEqual(io.read_text(special), "")
+        alias = os.path.join(self.root, "link")
+        os.symlink(path, alias)
+        io.write_text(alias, "é!", sync=True)
+        self.assertEqual(io.read_text(alias, limit=1), "�")
+        self.assertEqual((io.read_text(alias), self.read(path)), ("é!", "old"))
+        with mock.patch.object(os, "fsync", side_effect=OSError("disk error")), self.assertRaises(OSError):
+            io.write_text(path, "incomplete", sync=True)
+        self.assertEqual(self.read(path), "old")
+        self.assertFalse(any(name.endswith(".tmp") for name in os.listdir(self.root)))
+        with self.assertRaises(FileExistsError):
+            io.create_json(path, {"replacement": True})
+        self.assertEqual(self.read(path), "old")
+
+    def test_trash_config_is_absolute_and_cannot_resolve_back_into_the_project(self):
+        alias = os.path.join(self.top, "link-to-project")
+        os.symlink(self.root, alias)
+        with mock.patch.dict(os.environ, HOME=self.top, RSEARCH_CONFIG=os.path.join(os.path.dirname(BIN), "config.yaml")):
+            default = lib.load_config(self.root)["trash_dir"]
+            self.assertEqual(default, os.path.join(self.top, ".rsearch-trash"))
+            self.assertFalse(os.path.exists(default))
+        for invalid in ("relative", self.root, os.path.join(alias, "subdir"), "bad\0path", 42):
+            self.put(".rsearch/config.json", json.dumps({"trash_dir": invalid}))
+            with self.subTest(value=invalid), self.assertRaises(lib.ConfigError):
+                lib.load_config(self.root)
+        self.assertFalse(os.path.exists(os.path.join(self.root, "subdir")))
+
+    def test_linked_trash_destinations_cannot_redirect_a_move(self):
+        source = self.put("scratch", "keep if refused")
+        home = os.path.join(lib.load_config(self.root)["trash_dir"], "rsearch-" + lib.run_id(self.root))
+        os.makedirs(home)
+        day, manifest = os.path.join(home, time.strftime("%Y%m%d")), os.path.join(home, "manifest.jsonl")
+        for path, target in ((day, self.root), (manifest, source)):
+            os.symlink(target, path)
+            self.assertEqual(self.cli("trash", self.root, source, "--reason", "cleanup")[0], 1)
+            self.assertEqual(self.read(source), "keep if refused")
+            os.unlink(path)
 
     def test_trash_moves_and_never_deletes(self):
         self.goal()

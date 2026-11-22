@@ -16,5 +16,4 @@
 ## Rules
 - stall: 3
 - patience: 6h
-- budget: 48h
 - review: 2

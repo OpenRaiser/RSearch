@@ -20,7 +20,7 @@ Error switches (all optional):
   FAKE_NATIVE_RESUME_ERROR=1     --resume exits 1
   FAKE_NATIVE_STOP_ERROR=1       stop exits 1
 """
-import fcntl, json, os, re, sys, uuid
+import fcntl, json, os, re, sys, time, uuid
 from contextlib import contextmanager
 
 STATE = os.environ.get("FAKE_NATIVE_STATE")
@@ -120,7 +120,7 @@ def find(data, ident):
 def make_row(data, sid, name):
     row = {"id": str(data["next_id"]), "kind": "background", "state": "working",
            "sessionId": sid, "name": name or "", "cwd": os.path.realpath(os.getcwd()),
-           "pid": os.getpid(), "status": "busy"}
+           "pid": os.getpid(), "startedAt": time.time_ns(), "status": "busy"}
     data["next_id"] = int(data["next_id"]) + 1
     data["sessions"].append(row)
     return row
@@ -190,10 +190,13 @@ def command_bg(data):
         if row is not None and row.get("pid"):
             save(data)
             die("refusing to resume a live session", 7)
-        if row is None:
+        if os.environ.get('FAKE_NATIVE_IGNORE_SESSION_ID'):
+            row = make_row(data, str(uuid.uuid4()), name)
+        elif row is None:
             row = make_row(data, resume, name)
-        row["state"], row["status"], row["waitingFor"], row["pid"] = "working", "busy", None, os.getpid()
-        row["name"] = name or row.get("name") or ""
+        row.update(state='working', status='busy', waitingFor=None, pid=os.getpid(), startedAt=time.time_ns())
+        row['name'] = name or row.get('name') or ''
+        item['actual_session_id'] = row['sessionId']
     else:
         if os.environ.get("FAKE_NATIVE_TRUST_ERROR"):
             save(data)

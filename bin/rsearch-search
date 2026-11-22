@@ -18,8 +18,8 @@ PROJECT/.rsearch, so agents that run in parallel never share a writer.
                                                 run the locked checks of the batch inside COPY and record every KR.
                                                 The status of the project itself does not change
   rsearch-search candidates ROOT [--batch ID] [--json]
-  rsearch-search batch-complete ROOT ID         close a batch. The result names the candidates that have no finished
-                                                evaluation, and says when the code maintenance is due
+  rsearch-search batch-complete ROOT ID         close a batch. The result names candidates without a valid primary
+                                                score, and says when the code maintenance is due
   rsearch-search lesson ROOT --title T --rule R --kind success|failure --evidence REF [--evidence REF]
   rsearch-search lessons ROOT
   rsearch-search maintenance-complete ROOT --note TEXT [--evidence REF]
@@ -29,29 +29,27 @@ PROJECT/.rsearch, so agents that run in parallel never share a writer.
 
 Records: advice/<id>.json with latest.json, batches/<id>.json, candidates/<id>.json,
 candidate-evidence/<candidate>/<evaluation>.json, lessons/<id>.json, maintenance.json. ADVISOR.md and LESSONS.md
-are views of them. Every command prints one JSON object (candidates and lessons print text). score ends with 0
-when the evaluation ran to its end, also when KRs are not met, and with 1 when it failed or timed out. A batch
-needs a locked goal: it keeps the locked version.
+are views of them. Every command prints one JSON object (candidates and lessons print text). With a search spec,
+score exits 0 for a valid primary measurement, even one below target, and 1 for a failed or unmeasured attempt.
+Without a spec it only reports the checks: a completed run exits 0 but does not count as a scored candidate.
 """
-import argparse, errno, fcntl, hashlib, json, os, re, secrets, signal, subprocess, sys, time, unicodedata
+import argparse, errno, fcntl, hashlib, json, os, secrets, signal, stat, subprocess, sys, time, unicodedata
 from contextlib import contextmanager
 
 BIN = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, BIN)
+from rsearch_io import create_json, iter_records, read_bytes, read_json, write_text
 from rsearch_lib import (SKILL, SPEC_NAMES, ConfigError, SpecError, control_dir, copies_dir, document,  # noqa: E402
-                         gate, load_config, metadata_dir, record_dir, run_id, validate_spec,
-                         write_text_atomic as write_text)
+                         finite_number, gate, load_config, metadata_dir, record_dir, run_id, validate_spec)
+from rsearch_scores import ID, candidate_results, check_only, receipts_of, score_fields, scored, spec_of
 
 DECISIONS = ("adopted", "partial", "rejected", "none", "unreviewed")
-ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$")
 OBJECTIVE_HINT = "<One sentence: for whom, what, and to what level. Do not say how.>"
 
 
 class Refused(Exception):
     """What the caller asked for cannot be done. The text is one line for stderr."""
 
-
-# ---------------------------------------------------------------------------------------------------- records
 
 def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -62,7 +60,7 @@ def new_id(prefix):
 
 
 def safe_id(value, what):
-    if not isinstance(value, str) or not ID.match(value):
+    if not isinstance(value, str) or not ID.fullmatch(value):
         raise Refused("%s %r: use letters, digits, '.', '_' and '-' (at most 80 characters)" % (what, value))
     return value
 
@@ -78,39 +76,8 @@ def record_path(root, kind, *ids):
     return os.path.join(record_dir(root, kind), *[safe_id(i, "id") for i in ids]) + ".json"
 
 
-def read_json(path, settle=False):
-    """A record, or None. settle: another process may be creating it at this moment."""
-    for _ in range(100 if settle else 1):
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except FileNotFoundError:
-            return None
-        except (OSError, ValueError):
-            pass
-        if settle:
-            time.sleep(0.005)
-    return None
-
-
 def write_json(path, data):
-    """Replace a record. A reader sees the old file or the new one, never a part."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.tmp-%d-%s" % (path, os.getpid(), secrets.token_hex(3))
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, path)
-
-
-def create_json(path, data):
-    """Create a record that must not exist yet: of several creators exactly one wins (FileExistsError for the rest)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644), "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
+    write_text(path, json.dumps(data, ensure_ascii=False, indent=1), sync=True)
 
 
 def create_with_new_id(root, kind, prefix, body, *parents):
@@ -125,12 +92,7 @@ def create_with_new_id(root, kind, prefix, body, *parents):
 
 
 def records(directory):
-    try:
-        names = sorted(os.listdir(directory))
-    except OSError:
-        return []
-    found = (read_json(os.path.join(directory, n)) for n in names if n.endswith(".json") and not n.startswith("."))
-    return [r for r in found if r]
+    return list(iter_records(directory))
 
 
 @contextmanager
@@ -147,8 +109,6 @@ def references(values, need=False):
         raise Refused("at least one --evidence is needed: a candidate, a batch or the path of a file with the proof")
     return refs
 
-
-# ----------------------------------------------------------------------------------------------------- advice
 
 def publish_advice(root, text, summary=""):
     """One version of the advice. The same text is the same version. ADVISOR.md shows the latest one."""
@@ -173,42 +133,21 @@ def publish_advice(root, text, summary=""):
 
 def latest_advice(root):
     pointer = read_json(os.path.join(record_dir(root, "advice"), "latest.json")) or {}
-    if not ID.match(str(pointer.get("id") or "")):
+    if not isinstance(pointer.get("id"), str) or not ID.fullmatch(pointer["id"]):
         return None
     return read_json(record_path(root, "advice", pointer["id"]))
 
 
-# ---------------------------------------------------------------------------------------------------- batches
-
-def spec_snapshot(root):
-    """The specification that holds now: the frozen one of the locked version. Before the first lock: the
-    project's draft."""
-    gdir = gate(root)[0]
-    for directory in [gdir or metadata_dir(root)]:
-        for name in SPEC_NAMES[::-1]:
-            path = os.path.join(directory, name)
-            if os.path.isfile(path):
-                with open(path, "rb") as f:
-                    raw = f.read(4 << 20)
-                return {"path": path, "hash": hashlib.sha256(raw).hexdigest(), "text": raw.decode("utf-8", "replace"),
-                        "frozen": directory == gdir}
+def spec_snapshot(root, gdir):
+    """Read from this locked version, or from the draft before the first lock."""
+    directory = gdir or metadata_dir(root)
+    for name in SPEC_NAMES[::-1]:
+        path = os.path.join(directory, name)
+        if os.path.isfile(path):
+            raw = read_bytes(path, 4 << 20)
+            return {"path": path, "hash": hashlib.sha256(raw).hexdigest(), "text": raw.decode("utf-8", "replace"),
+                    "frozen": bool(gdir)}
     return None
-
-
-def spec_of(snapshot):
-    """The specification of a snapshot (spec_snapshot, or the one that a batch keeps), parsed. None: there is none."""
-    text = (snapshot or {}).get("text")
-    if not isinstance(text, str):
-        return None
-    try:
-        try:
-            data = json.loads(text)
-        except ValueError:
-            import yaml
-            data = yaml.safe_load(text)
-        return validate_spec(data)
-    except Exception:                   # a snapshot that cannot be read gives no ranking and no coverage; nothing fails
-        return None
 
 
 def create_batch(root, hypothesis, decision="unreviewed", rationale="", unbatched=False):
@@ -221,7 +160,7 @@ def create_batch(root, hypothesis, decision="unreviewed", rationale="", unbatche
     gdir, version = gate(root)
     if not gdir:
         raise Refused("nothing is locked for %s: a batch keeps the locked version. Lock the goal first (okr-check lock)" % root)
-    spec = spec_snapshot(root)
+    spec = spec_snapshot(root, gdir)
     return create_with_new_id(root, "batches", "b", {
         "schema_version": 1, "id": None, "created_at": now(), "status": "open", "hypothesis": hypothesis,
         "advice_id": advice["id"] if advice else None, "advice_decision": decision, "rationale": rationale,
@@ -238,23 +177,25 @@ def get_batch(root, batch_id):
 
 
 def complete_batch(root, batch_id):
-    """Close a batch. What was registered and has no finished evaluation is named, not hidden."""
+    """Project today's scores, but persist the closure and its in-flight attempts just once."""
     root = project(root)
     path = record_path(root, "batches", batch_id)
     with locked(path):
         batch = get_batch(root, batch_id)
-        if batch.get("status") != "completed":
-            members = [c for c in records(record_dir(root, "candidates")) if c.get("batch_id") == batch_id]
-            evaluations = {c["id"]: evaluations_of(root, c["id"]) for c in members}
-            batch.update({
-                "status": "completed", "completed_at": now(),
-                "unscored_candidates": [c for c, es in evaluations.items() if not scored(es)],
-                "unfinished_evaluations": [e["id"] for es in evaluations.values() for e in es if e["status"] == "running"]})
+        closing = batch.get("status") != "completed"
+        unscored, running = [], []
+        for candidate, _, attempts in candidate_results(root, batch_id):
+            if closing:
+                attempts = list(attempts)
+                running.extend(e.get("id") for e in attempts if e.get("status") == "running")
+            if not scored(attempts):
+                unscored.append(candidate["id"])
+        batch["unscored_candidates"] = unscored
+        if closing:
+            batch.update(status="completed", completed_at=now(), unfinished_evaluations=running)
             write_json(path, batch)
     return batch
 
-
-# ------------------------------------------------------------------------------------------------- candidates
 
 def register(root, copy, batch_id=None, candidate=None, hypothesis="", parameters=None):
     """-> (the candidate, its batch). A candidate with a name can come again (a retry): it keeps its copy and its
@@ -335,12 +276,13 @@ def evaluate(root, copy, batch_id=None, candidate=None, hypothesis="", parameter
         "search_spec_hash": batch.get("search_spec_hash"), "rows": [], "met": None, "total": None,
         "evaluation_seconds": None}, record["id"])
     path = record_path(root, "candidate-evidence", record["id"], ev["id"])
-    try:
-        limit = float(os.environ.get("RSEARCH_EVALUATE_TIMEOUT") or 1800)
-    except ValueError:
+    limit = finite_number(os.environ.get("RSEARCH_EVALUATE_TIMEOUT"))
+    if limit is None:
         limit = 1800.0
     started, out, err, code, problem = time.monotonic(), "", "", None, ""
-    if not os.path.isdir(record["copy"]):
+    if pinned is None:
+        problem = "the batch has no locked gate version"
+    elif not os.path.isdir(record["copy"]):
         problem = "the copy %s is not a directory" % record["copy"]
     elif not ENDED["signal"]:
         try:
@@ -369,54 +311,46 @@ def evaluate(root, copy, batch_id=None, candidate=None, hypothesis="", parameter
             problem = "the checks printed no result (a JSON object with rows)"
         elif data.get("schema_version", 1) != 1:
             problem = "the checks printed schema_version %r; this command reads 1" % data.get("schema_version")
-        elif pinned and data.get("gate_version") != pinned:
+        elif type(data.get("gate_version")) is not int or data["gate_version"] != pinned:
             problem = "the checks used gate version %r; the batch needs %d" % (data.get("gate_version"), pinned)
     if problem:
         ev.update({"status": "timeout" if ev["status"] == "timeout" else "failed", "error": problem,
                    "stdout_tail": out[-4000:], "stderr_tail": err[-2000:]})
     else:
         rows = [{"id": str(r.get("id", "")), "title": str(r.get("title", "")), "check": str(r.get("check", "")),
-                 "target": str(r.get("target") or ""), "value": r.get("value"), "met": bool(r.get("met")),
-                 "evidence": str(r.get("evidence", ""))} for r in data["rows"]]
+                 "target": "" if r.get("target") is None else str(r["target"]), "value": r.get("value"),
+                 "met": r.get("met") is True, "closed": r.get("closed"), "evidence": str(r.get("evidence", ""))}
+                for r in data["rows"]]
         ev.update({"status": "completed", "rows": rows, "met": sum(r["met"] for r in rows), "total": len(rows)})
     ev.update({"exit_code": code, "finished_at": now(), "evaluation_seconds": round(time.monotonic() - started, 3)})
+    ev.update(score_fields(spec_of(batch.get("search_spec")), ev), check_only=check_only(batch, ev))
     write_json(path, ev)
     return dict(ev, record=path, candidate_record=record_path(root, "candidates", record["id"]))
 
 
-def scored(evaluations):
-    """Has one of these evaluations run to its end? One that failed or timed out gave no score."""
-    return any(e["status"] == "completed" for e in evaluations)
-
-
-def evaluations_of(root, candidate_id):
-    """The evaluations of a candidate, newest first, without the raw output of the checks."""
-    found = [{"id": e.get("id"), "status": e.get("status"), "met": e.get("met"), "total": e.get("total"),
-              "started_at": e.get("started_at"), "finished_at": e.get("finished_at"),
-              "evaluation_seconds": e.get("evaluation_seconds"), "gate_version": e.get("gate_version"),
-              "search_spec_hash": e.get("search_spec_hash"), "error": e.get("error") or "",
-              "metrics": [{k: r.get(k) for k in ("id", "value", "target", "met")}
-                          for r in e.get("rows") or [] if isinstance(r, dict)]}
-             for e in records(os.path.join(record_dir(root, "candidate-evidence"), candidate_id))]
-    return sorted(found, key=lambda e: (e["started_at"] or "", e["id"] or ""), reverse=True)
+def evaluation_view(receipt):
+    fields = ("id", "status", "met", "total", "started_at", "finished_at", "evaluation_seconds", "gate_version",
+              "search_spec_hash", "primary_kr", "primary_value", "score_valid", "score_error", "check_only")
+    rows = receipt.get("rows")
+    metrics = [{k: r.get(k) for k in ("id", "value", "target", "met")}
+               for r in (rows if isinstance(rows, list) else []) if isinstance(r, dict)]
+    return dict({k: receipt.get(k) for k in fields}, error=receipt.get("error") or "", metrics=metrics)
 
 
 def rank(spec, evaluation):
-    """-> (sort key, main KR, its value). Higher is better: first every other KR (the guards) met, then the main
-    metric in the direction of the objective. Without a specification: the number of KRs that are met."""
+    """Guards come first, then the primary in the requested direction. Check-only projects compare KRs met."""
     fallback = (evaluation.get("met") or 0, evaluation.get("finished_at") or "")
     if not spec:
         return (0, 0, float("-inf")) + fallback, None, None
     primary = spec["evaluation"]["primary_kr"]
-    guards = [bool(m["met"]) for m in evaluation["metrics"] if m["id"] != primary]
-    try:
-        value = float(next(m["value"] for m in evaluation["metrics"] if m["id"] == primary))
-        if value != value or value in (float("inf"), float("-inf")):
-            raise ValueError(value)
-    except (StopIteration, TypeError, ValueError):          # the main check gave no number: it ranks last among equals
-        return (int(all(guards)), sum(guards), float("-inf")) + fallback, None, None
+    metrics = evaluation["metrics"]
+    guards = [m["met"] is True for m in metrics if m["id"] != primary]
+    value = evaluation.get("primary_value")
+    if "primary_value" not in evaluation:
+        value = score_fields(spec, {"status": "completed", "rows": metrics})["primary_value"]
     sign = -1 if "minimize" in spec["objective"] else 1
-    return (int(all(guards)), sum(guards), sign * value) + fallback, primary, value
+    order = (int(all(guards)), sum(guards), float("-inf") if value is None else sign * value) + fallback
+    return order, primary if value is not None else None, value
 
 
 def list_candidates(root, batch_id=None):
@@ -425,24 +359,20 @@ def list_candidates(root, batch_id=None):
     root = project(root)
     if batch_id is not None:
         get_batch(root, batch_id)
-    candidates, scopes, specs = [], {}, {}
-    for record in records(record_dir(root, "candidates")):
-        if batch_id is not None and record.get("batch_id") != batch_id:
-            continue
-        evaluations = evaluations_of(root, record.get("id") or "")
-        candidates.append(dict(record, evaluations=evaluations, latest=evaluations[0] if evaluations else None))
-        batch = record.get("batch_id")
-        if batch not in specs:
-            kept = read_json(record_path(root, "batches", batch)) if ID.match(str(batch)) else None
-            specs[batch] = spec_of((kept or {}).get("search_spec"))
+    candidates, scopes = [], {}
+    for record, spec, attempts in candidate_results(root, batch_id):
+        evaluations = sorted(map(evaluation_view, attempts), key=lambda e: (e["started_at"] or "", e["id"] or ""),
+                             reverse=True)
+        candidates.append(dict(record, evaluations=evaluations, latest=evaluations[0] if evaluations else None,
+                               scored=scored(evaluations)))
         for evaluation in evaluations:
-            if evaluation["status"] != "completed":
+            if not (evaluation["score_valid"] or evaluation["check_only"]):
                 continue
             key = (evaluation["gate_version"], evaluation["search_spec_hash"])
             scope = scopes.setdefault(key, {"gate_version": key[0], "search_spec_hash": key[1], "evaluations": 0,
                                             "best": None, "_key": None})
             scope["evaluations"] += 1
-            order, primary, value = rank(specs[batch], evaluation)
+            order, primary, value = rank(spec, evaluation)
             if scope["_key"] is None or order > scope["_key"]:
                 scope["_key"] = order
                 scope["best"] = {"candidate_id": record["id"], "evaluation_id": evaluation["id"],
@@ -452,6 +382,7 @@ def list_candidates(root, batch_id=None):
     ordered = sorted(scopes.values(), key=lambda s: (s["gate_version"] if isinstance(s["gate_version"], int) else -1,
                                                      s["search_spec_hash"] or ""))
     return {"root": root, "batch_id": batch_id, "candidates": candidates,
+            "scored_candidates": len({c["id"] for c in candidates if c["scored"]}),
             "scopes": [{k: v for k, v in s.items() if k != "_key"} for s in ordered]}
 
 
@@ -477,8 +408,8 @@ def coverage(spec, candidates):
 def context(root):
     """What an agent needs before it plans the next batch, in one object."""
     root = project(root)
-    listing, snapshot, advice = list_candidates(root), spec_snapshot(root), latest_advice(root)
     gate_dir, gate_version = gate(root)
+    listing, snapshot, advice = list_candidates(root), spec_snapshot(root, gate_dir), latest_advice(root)
     spec = spec_of(snapshot)
     by_batch = {}
     for candidate in listing["candidates"]:
@@ -497,17 +428,16 @@ def context(root):
                           "record": record_path(root, "advice", advice["id"])} if advice else None,
         "advisor_document": document(root, "ADVISOR.md"),
         "batch_count": len(batches), "candidate_count": len(listing["candidates"]),
+        "scored_candidates": listing["scored_candidates"],
         "batches": [{"id": b.get("id"), "status": b.get("status"), "hypothesis": b.get("hypothesis"),
                      "advice_id": b.get("advice_id"), "advice_decision": b.get("advice_decision"),
                      "gate_version": b.get("gate_version"), "created_at": b.get("created_at"),
                      "candidates": len(by_batch.get(b.get("id"), [])),
-                     "unscored": [c["id"] for c in by_batch.get(b.get("id"), []) if not scored(c["evaluations"])]}
+                     "unscored": [c["id"] for c in by_batch.get(b.get("id"), []) if not c["scored"]]}
                     for b in batches[:10]],
         "recent_results": recent[:10], "scopes": listing["scopes"], "maintenance": maintenance(root),
         "lessons": os.path.join(control_dir(root), "LESSONS.md")}
 
-
-# ---------------------------------------------------------------------------------------------------- lessons
 
 def add_lesson(root, title, rule, kind, evidence):
     """One reusable finding with its proof. The same kind, title and rule is the same lesson: its proofs are
@@ -558,12 +488,10 @@ def render_lessons(root):
     return text
 
 
-# ------------------------------------------------------------------------------------------------ maintenance
-
 def maintenance(root):
     """Code maintenance is due after every N completed batches (maintenance.every_batches of the search
     specification, default 5, 0 = never). The work itself is one candidate of the working session."""
-    spec = spec_of(spec_snapshot(root))
+    spec = spec_of(spec_snapshot(root, gate(root)[0]))
     every = spec["maintenance"]["every_batches"] if spec else 5
     completed = sum(1 for b in records(record_dir(root, "batches")) if b.get("status") == "completed")
     base = (read_json(os.path.join(control_dir(root), "maintenance.json")) or {}).get("completed_batches")
@@ -585,8 +513,6 @@ def maintenance_complete(root, note, evidence):
         write_json(path, {"schema_version": 1, "completed_batches": completed, "history": history + [entry]})
     return dict(entry, maintenance=maintenance(root))
 
-
-# ------------------------------------------------------------------------------------------------------ trash
 
 def trash(root, paths, reason, evidence):
     """Move paths into <trash_dir>/rsearch-<project id>/<date>/. Nothing is deleted and nothing is replaced.
@@ -616,11 +542,14 @@ def trash(root, paths, reason, evidence):
                 raise Refused("%s belongs to the project's goal or records; it stays" % target)
         elif os.path.commonpath([root, os.path.realpath(target)]) == os.path.realpath(target):
             raise Refused("%s contains the project; it stays" % target)
-        elif not candidates:
+        elif os.path.islink(target) or not candidates:
             raise Refused("%s is outside the project and is not the copy of a candidate" % target)
+        if os.path.commonpath([target, home]) in (target, home):
+            raise Refused("%s overlaps the trash directory; it stays" % target)
         recent = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3600))
         for c in candidates:
-            if any(e["status"] == "running" and (e["started_at"] or "") > recent for e in evaluations_of(root, c["id"])):
+            if any(e.get("status") == "running" and (e.get("started_at") or "") > recent
+                   for e in receipts_of(root, c["id"])):
                 raise Refused("an evaluation of candidate %s is still running in %s" % (c["id"], target))
         if os.path.isdir(target) and os.path.isfile(os.path.join(target, ".git")):
             raise Refused("%s is a linked git worktree: run `git worktree move` for it (same file system), or move it "
@@ -628,26 +557,35 @@ def trash(root, paths, reason, evidence):
         if target not in targets:
             targets.append(target)
     day, moved = os.path.join(home, time.strftime("%Y%m%d")), []
+    if os.path.realpath(day) != day:
+        raise Refused("the trash directory %s must not traverse a symlink" % day)
     os.makedirs(day, exist_ok=True)
-    for target in targets:
-        destination = os.path.join(day, "%s-%s-%s" % (time.strftime("%H%M%S"), secrets.token_hex(3), os.path.basename(target)))
-        try:
-            os.rename(target, destination)
-        except OSError as exc:
-            if exc.errno != errno.EXDEV:
-                raise Refused("cannot move %s: %s" % (target, exc))
-            done = subprocess.run(["mv", "--", target, destination], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT)
-            if done.returncode:
-                raise Refused("cannot move %s: %s" % (target, " ".join(done.stdout.decode("utf-8", "replace").split())[-300:]))
-        moved.append({"from": target, "to": destination})
-        with open(os.path.join(home, "manifest.jsonl"), "a", encoding="utf-8") as f:
-            f.write(json.dumps({"at": now(), "from": target, "to": destination, "reason": reason,
-                                "evidence": references(evidence)}, ensure_ascii=False) + "\n")
-    return {"trash_dir": home, "manifest": os.path.join(home, "manifest.jsonl"), "moved": moved, "reason": reason}
+    manifest = os.path.join(home, "manifest.jsonl")
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(manifest, flags, 0o644), "a", encoding="utf-8") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise Refused("the trash manifest must be a regular, unshared file: %s" % manifest)
+        fcntl.flock(f, fcntl.LOCK_EX)
+        for target in targets:
+            name = "%s-%s-%s" % (time.strftime("%H%M%S"), secrets.token_hex(8), os.path.basename(target))
+            destination = os.path.join(day, name)
+            if os.path.lexists(destination):
+                raise Refused("refusing to replace %s" % destination)
+            try:
+                os.rename(target, destination)
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise Refused("cannot move %s: %s" % (target, exc))
+                done = subprocess.run(["mv", "-n", "--", target, destination], stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                if done.returncode or os.path.lexists(target):
+                    raise Refused("cannot move %s: %s" % (target, done.stdout.decode("utf-8", "replace").strip()[-300:]))
+            moved.append({"from": target, "to": destination})
+            f.write(json.dumps(dict(moved[-1], at=now(), reason=reason, evidence=references(evidence)), ensure_ascii=False) + "\n")
+            f.flush()
+    return {"trash_dir": home, "manifest": manifest, "moved": moved, "reason": reason}
 
-
-# ------------------------------------------------------------------------------------------------------- init
 
 def init(root, objective=None):
     """Create the goal files that are missing: .rsearch/OKR.md, search.yaml, okr/ and .gitignore. A project with a
@@ -684,8 +622,6 @@ def init(root, objective=None):
                     "okr-check try, okr-check lock, rsearch-run --go."}
 
 
-# -------------------------------------------------------------------------------------------------------- CLI
-
 def json_argument(text, what):
     if text is None:
         return None
@@ -706,7 +642,7 @@ def cmd_batch(a):
                           "candidate needs the path of its own copy")
     with locked(os.path.join(control_dir(project(a.root)), "batch-plan")):      # a plan that loses a name opens no batch
         names = [safe_id(c["id"], "candidate id") for c in plan if c.get("id") is not None]
-        taken = [n for n in names if names.count(n) > 1 or os.path.exists(record_path(a.root, "candidates", n))]
+        taken = [n for n in names if names.count(n) > 1 or os.path.lexists(record_path(a.root, "candidates", n))]
         if taken:
             raise Refused("candidate ids that are already used: %s" % ", ".join(sorted(set(taken))))
         batch = create_batch(a.root, a.hypothesis, a.decision, a.rationale)
@@ -720,7 +656,7 @@ def cmd_score(a):
         signal.signal(signum, on_signal)
     result = evaluate(a.root, a.copy, a.batch, a.candidate, a.hypothesis, json_argument(a.parameters, "--parameters"))
     print(json.dumps(result, ensure_ascii=False))
-    return 128 + ENDED["signal"] if ENDED["signal"] else (0 if result["status"] == "completed" else 1)
+    return 128 + ENDED["signal"] if ENDED["signal"] else int(not (result["score_valid"] or result["check_only"]))
 
 
 def cmd_advice(a):
@@ -737,11 +673,14 @@ def cmd_candidates(a):
     data = list_candidates(a.root, a.batch)
     if a.json:
         return data
-    lines = ["ID\tSTATUS\tMET\tBATCH\tHYPOTHESIS"]
+    lines = ["ID\tLATEST EVALUATION\tSCORED\tMET\tBATCH\tHYPOTHESIS"]
     for c in data["candidates"]:
         latest = c["latest"] or {}
-        lines.append("%s\t%s\t%s\t%s\t%s" % (
-            c.get("id"), latest.get("status") or "no score",
+        status = latest.get("status") or "no evaluation"
+        if status == "completed" and not latest["score_valid"]:
+            status += " (checks only)" if latest["check_only"] else " (no score)"
+        lines.append("%s\t%s\t%s\t%s\t%s\t%s" % (
+            c.get("id"), status, "yes" if c["scored"] else "no",
             "-" if latest.get("met") is None else "%s/%s" % (latest["met"], latest["total"]),
             c.get("batch_id"), " ".join(str(c.get("hypothesis") or "").split())))
     lines += ["best of gate %s, spec %s: %s (%s/%s%s)" % (

@@ -13,14 +13,25 @@ Layout of a project (PROJECT is the directory of one goal):
 A project that has only PROJECT/OKR.md (the older layout) keeps its goal documents at the root and its state in
 ~/.rsearch. Nothing is moved for it.
 """
-import hashlib, json, os, re
+import hashlib, json, math, os, re
+
+from rsearch_io import read_bytes, read_json, read_text, write_text as write_text_atomic
 
 SKILL = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 SPEC_NAMES = ("search.yaml", "search.json")
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 
 
-# ---------------------------------------------------------------------------------------------------- paths
+def finite_number(value):
+    """A finite numeric reading, including zero, or None (booleans are not numbers here)."""
+    if type(value) not in (int, float, str):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
 
 def control_dir(root):
     return os.path.join(os.path.realpath(root), ".rsearch")
@@ -67,16 +78,15 @@ def run_home(root):
     return homes[0]
 
 
+def load_state(root):
+    return read_json(os.path.join(run_home(root), 'state.json'), limit=4 << 20) or {}
+
+
 def gate(root):
     """-> (the directory of the locked version, its number), or (None, 0) when nothing is locked."""
-    home, current = run_home(root), ""
-    if os.path.isfile(os.path.join(home, "current")):           # a pipe or a device in its place must not block
-        try:
-            with open(os.path.join(home, "current"), encoding="utf-8") as f:
-                current = f.read(64).strip()
-        except OSError:
-            pass
-    if current.isdigit() and os.path.isfile(os.path.join(home, "gates", current, "OKR.md")):
+    home = run_home(root)
+    current = read_text(os.path.join(home, "current"), 64).strip()
+    if re.fullmatch(r"[0-9]+", current) and os.path.isfile(os.path.join(home, "gates", current, "OKR.md")):
         return os.path.join(home, "gates", current), int(current)
     return None, 0
 
@@ -94,17 +104,6 @@ def session_logs(root):
     return [os.path.join(base, "projects", slug) for base in dict.fromkeys(b for b in bases if b)]
 
 
-def write_text_atomic(path, text):
-    """Replace a text file: a reader sees the old file or the new one, never a part."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = "%s.%d-%s.tmp" % (path, os.getpid(), os.urandom(3).hex())
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write(text)
-    os.replace(tmp, path)
-
-
-# --------------------------------------------------------------------------------------------------- config
-
 class ConfigError(ValueError):
     pass
 
@@ -112,9 +111,8 @@ class ConfigError(ValueError):
 def read_mapping(path):
     """One YAML (or JSON) file whose top level is a mapping. An empty file is an empty mapping."""
     try:
-        with open(path, encoding="utf-8") as f:
-            text = f.read(4 << 20)
-        if path.endswith(".json"):
+        text = read_bytes(path, 4 << 20).decode("utf-8")
+        if os.fspath(path).endswith(".json"):
             data = json.loads(text)
         else:
             try:
@@ -180,13 +178,16 @@ def load_config(root=None):
     gateway = cfg.setdefault("gateway", {})
     if not isinstance(gateway, dict) or any(not isinstance(v, str) for v in gateway.values()):
         raise ConfigError("config: gateway.base_url and gateway.custom_headers must be text")
-    if not isinstance(cfg.get("trash_dir"), str):
-        raise ConfigError("config: trash_dir must be a path")
-    cfg["trash_dir"] = os.path.abspath(os.path.expanduser(cfg["trash_dir"]))
+    trash = cfg.get("trash_dir")
+    if not isinstance(trash, str) or "\0" in trash or not os.path.isabs(trash := os.path.expanduser(trash)):
+        raise ConfigError("config: trash_dir must be an absolute path (or start with ~/)")
+    trash = os.path.realpath(trash)
+    project = os.path.realpath(root) if root is not None else None
+    if project is not None and os.path.commonpath([project, trash]) == project:
+        raise ConfigError("config: trash_dir must be outside the project: %s" % trash)
+    cfg["trash_dir"] = trash
     return cfg
 
-
-# ----------------------------------------------------------------------------------------------------- spec
 
 class SpecError(ValueError):
     pass

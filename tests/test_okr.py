@@ -85,7 +85,7 @@ class Parser(Case):
         self.put("OKR.md", text + rules)
         code, out, err = self.check()
         self.assertEqual(code, 1, out)
-        self.assertIn("HUMAN", out)
+        self.assertIn("STALLED", out)
         self.assertIn(needle, out)
         code, out, err = self.lock()
         self.assertNotEqual(code, 0)
@@ -141,8 +141,11 @@ class Parser(Case):
         self.bad(kr, "whole number", "\n## Rules\n- budget: 2h\n- stall: three\n")
         self.bad(kr, "budget", "\n## Rules\n- budget: 2 days\n")
         self.bad(kr, "unknown field", "\n## Rules\n- budget: 2h\n- stal: 3\n")
-        self.bad(kr, "'budget' is missing", "\n## Rules\n- stall: 3\n")
-        self.bad(kr, "'budget' is missing", "")
+        for ok_rules in ("\n## Rules\n- stall: 3\n", ""):
+            self.put("OKR.md", kr + ok_rules)
+            code, out, _ = self.check()
+            self.assertEqual(code, 0, out)
+            self.assertIn("STATUS: DONE", out)
         self.bad(kr, "use 1 to 8", "\n## Rules\n- budget: 2h\n- stall: 9\n")
         self.bad(kr, "patience", "\n## Rules\n- budget: 2h\n- patience: soon\n")
         self.bad("## KR1 a\n- check: `true`\n- timeout: 1200\n## KR2 b\n- check: `true`\n- timeout: 400\n", "add up to 1600")
@@ -338,16 +341,24 @@ class Gate(Case):
         self.assertIn("KR1 would be met at once", self.lock(role="advisor")[2])
         self.assertIn("STATUS: WORKING", self.status())
         self.draft("okr/v.sh", "echo 0\n")
-        for weaker in ("- review: 0", "- review: 5", "- budget: 99h", "- stall: 8", "- patience: 9h"):
+        for weaker in ("- review: 0", "- stall: 8", "- patience: 9h"):
             name = weaker.split(":")[0]
             lines = [l for l in rules.splitlines() if not l.startswith(name + ":")] + [weaker]
             self.draft("OKR.md", base + "\n".join(lines) + "\n")
             code, out, err = self.lock(role="advisor")
             self.assertNotEqual(code, 0, weaker)
-            self.assertIn("only a person changes", err, weaker)
-        self.assertIn("only a person can force", self.lock("--force", role="advisor")[2])
+            self.assertIn("only the owner can weaken", err, weaker)
+        self.assertIn("only the owner can force", self.lock("--force", role="advisor")[2])
         self.draft("OKR.md", base + rules)
         self.assertIn("a new cycle starts after this one is DONE", self.lock("--new-cycle", role="advisor")[2])
+        # Raising review or changing informational budget is not weakening and is allowed
+        for allowed in ("- budget: 99h", "- review: 5"):
+            name = allowed.split(":")[0]
+            lines = [l for l in rules.splitlines() if not l.startswith(name + ":")] + [allowed]
+            rules = "\n".join(lines) + "\n"
+            self.draft("OKR.md", base + rules)
+            code, out, err = self.lock(role="advisor")
+            self.assertEqual(code, 0, (allowed, out, err))
         self.draft("OKR.md", base.replace(">= 5", "> 5") + rules)
         code, out, _ = self.lock(role="advisor")
         self.assertEqual(code, 0, out)
@@ -445,7 +456,8 @@ class Flow(Case):
         st = self.state()
         st["idle"]["since"] = time.time() - 3600
         st["progress"]["at"] = time.time() - 7000
-        self.set_state(idle=st["idle"], progress=st["progress"])
+        st["real_progress"]["at"] = time.time() - 7000
+        self.set_state(idle=st["idle"], progress=st["progress"], real_progress=st["real_progress"])
         code, err = self.stop(shell)
         self.assertEqual(code, 2)
         self.assertIn("You have waited 60 minutes for a background shell task", err)
@@ -610,7 +622,7 @@ class Flow(Case):
         self.assertGreater(self.state()["number"], number)
         self.assertEqual(self.state()["last_status"], "REVIEW")
 
-    def test_a_rejection_is_a_new_kr_and_rounds_are_limited(self):
+    def test_a_rejection_is_a_new_kr_and_review_continues_autonomously(self):
         self.review_setup(rounds=1)
         self.stop()
         base = KR1 + RULES + "- review: 1\n"
@@ -626,44 +638,45 @@ class Flow(Case):
         self.assertIn("needs a marker", err)
         self.put("data/marker", "x")
         self.assertEqual(self.stop(), (0, ""))
-        self.assertIn("STATUS: REVIEW (all KRs met, waiting for the strong model to accept (1 extra rounds so far, at most 1)", self.status())
-        self.draft("OKR.md", self.get("OKR.md").replace("\n## Rules", "\n## KR3 more\n- check: `false`\n\n## Rules"))
+        self.assertIn("STATUS: REVIEW (all KRs met, waiting for the strong model to accept (1 extra rounds so far, reference 1))", self.status())
+        self.draft("OKR.md", self.get("OKR.md").replace("\n## Rules", "\n## KR3 more\n- check: `test -f data/more`\n\n## Rules"))
         code, out, err = self.lock(role="advisor")
-        self.assertNotEqual(code, 0)
-        self.assertIn("review rounds are used up", err)
-        self.assertIn("The draft is kept", err)
-        self.assertIn("STATUS: HUMAN (handed to a person: acceptance rounds exhausted", self.status())
-        self.assertIn("waiting for a person", self.lock(role="advisor")[2])
-        self.assertNotEqual(self.run_("accept", self.root, role="advisor")[0], 0)
+        self.assertEqual(code, 0, out + err)
+        self.assertIn("above reference 1", out)
+        self.assertIn("STATUS: WORKING", self.status())
+        self.put("data/more", "x")
         self.assertEqual(self.stop(), (0, ""))
-        self.assertIn("change: KR3 added", self.run_("try", self.root)[1])
-        self.assertEqual(self.run_("accept", self.root)[0], 0)
+        self.assertEqual(self.run_("accept", self.root, role="advisor")[0], 0)
         self.assertIn("STATUS: DONE", self.status())
 
-    def test_a_person_can_lock_the_kept_draft_instead(self):
-        self.review_setup(rounds=0 + 1)
-        self.stop()
-        self.draft("OKR.md", self.get("OKR.md").replace("\n## Rules", "\n## KR2 a\n- check: `test -f data/a`\n\n## Rules"))
-        self.assertEqual(self.lock(role="advisor")[0], 0)
-        self.put("data/a", "x")
-        self.stop()
-        self.draft("OKR.md", self.get("OKR.md").replace("\n## Rules", "\n## KR3 b\n- check: `test -f data/b`\n\n## Rules"))
-        self.assertNotEqual(self.lock(role="advisor")[0], 0)
-        self.assertIn("STATUS: HUMAN", self.status())
-        self.assertEqual(self.lock()[0], 0)
-        self.assertIn("STATUS: WORKING", self.status())
-
-    def test_escalate(self):
+    def test_advice_during_working_does_not_reset_stall_or_real_progress(self):
         self.put("OKR.md", OKR)
         self.lock()
-        self.assertEqual(self.run_("escalate", self.root, "need", "one", "GPU", role="worker")[0], 4)
-        code, out, _ = self.run_("escalate", self.root, "need", "one", "GPU", role="advisor")
-        self.assertEqual(code, 0)
-        self.assertIn("STATUS: HUMAN (handed to a person: need one GPU)", self.status())
+        initial_real_at = self.state()["real_progress"]["at"]
+        self.assertEqual(self.stop()[0], 2)
+        self.put("ADVISOR.md", "Keep trying A.\n")
+        self.assertEqual(self.stop()[0], 2)
+        self.put("ADVISOR.md", "Keep trying B.\n")
+        code, err = self.stop()
+        self.assertEqual(code, 2)
+        self.assertIn("STALLED (3 consecutive stop attempts without progress)", err)
         self.assertEqual(self.stop(), (0, ""))
-        self.assertNotEqual(self.run_("accept", self.root)[0], 0)
-        self.draft("OKR.md", OKR.replace(">= 3", ">= 4"))
-        self.assertEqual(self.lock()[0], 0)
+        self.assertIn("STATUS: STALLED", self.status())
+        # Once STALLED, new advice unblocks back to WORKING without moving real_progress
+        self.put("ADVISOR.md", "Unblock via C.\n")
+        self.assertIn("STATUS: WORKING", self.status())
+        self.assertEqual(self.state()["real_progress"]["at"], initial_real_at)
+        # Legacy escalated marker in state.json is ignored in autonomous mode
+        self.set_state(escalated="old handoff")
+        self.assertIn("STATUS: WORKING", self.status())
+
+    def test_escalate_is_disabled(self):
+        self.put("OKR.md", OKR)
+        self.lock()
+        for role in ("worker", "advisor", None):
+            code, out, err = self.run_("escalate", self.root, "need", "one", "GPU", role=role)
+            self.assertNotEqual(code, 0)
+            self.assertIn("disabled in autonomous mode", err)
         self.assertIn("STATUS: WORKING", self.status())
 
     def test_a_lock_in_review_that_adds_no_open_kr_costs_no_round(self):
@@ -735,13 +748,16 @@ class Flow(Case):
         self.assertEqual(self.stop(), (0, ""))
         self.assertIn("STATUS: DONE", self.status())
 
-    def test_budget(self):
+    def test_budget_is_informational_and_never_halts(self):
         self.put("OKR.md", KR1 + "\n## Rules\n- budget: 1m\n")
         self.lock()
         self.assertEqual(self.stop()[0], 2)
         self.set_state(cycle_start=time.time() - 120)
-        self.assertEqual(self.stop(), (0, ""))
-        self.assertIn("HUMAN (this cycle's time budget is exhausted)", self.status())
+        self.assertEqual(self.stop()[0], 2)
+        self.assertIn("STATUS: WORKING", self.status())
+        status_md = self.get("STATUS.md")
+        self.assertIn("Cycle elapsed:", status_md)
+        self.assertIn("reference budget", status_md)
 
     def test_missing_or_broken_goal_fails_closed_then_releases(self):
         codes = [self.stop()[0] for _ in range(5)]
@@ -871,14 +887,17 @@ class Flow(Case):
         st = self.state()
         self.assertNotIn("alive_at", st)
         st["progress"]["at"] -= 5 * 3600
-        self.set_state(cycle_start=st["cycle_start"] - 5 * 3600, progress=st["progress"])      # locked 5 hours ago
-        self.assertIn("HUMAN (this cycle's time budget is exhausted)", self.status())
+        st["real_progress"]["at"] -= 5 * 3600
+        self.set_state(cycle_start=st["cycle_start"] - 5 * 3600, progress=st["progress"],
+                       real_progress=st["real_progress"])            # locked 5 hours ago
+        self.assertIn("STALLED (no progress for 5.0 hours)", self.status())
         code, out, err = self.run_("clock", self.root)
         self.assertEqual(code, 0, err)
         self.assertIn("5.0 h in which nothing ran do not count", out)
         self.assertIn("\tclock\t", self.events())
+        self.assertAlmostEqual(time.time() - self.state()["real_progress"]["at"], 0, delta=30)
         self.assertEqual(self.stop()[0], 2)                         # WORKING again: the stop is blocked
-        self.assertIn("Time budget: 1.0 hours left", self.get("STATUS.md"))
+        self.assertIn("Cycle elapsed: 0.0 hours (reference budget 1.0 hours; never halts).", self.get("STATUS.md"))
 
     def test_time_between_a_stop_and_the_next_start_does_not_count(self):
         self.put("OKR.md", KR1 + "\n## Rules\n- budget: 4h\n- patience: 3h\n")
@@ -897,15 +916,16 @@ class Flow(Case):
         self.assertAlmostEqual(now - self.state()["cycle_start"], 3 * 3600, delta=30)
 
     def test_the_clock_gives_back_only_the_time_since_the_last_sign_of_life(self):
-        self.put("OKR.md", KR1 + "\n## Rules\n- budget: 1h\n")
+        self.put("OKR.md", KR1 + "\n## Rules\n- budget: 1h\n- patience: 1h\n")
         self.lock()
         self.assertEqual(self.stop()[0], 2)                         # a check by a session of the run: a sign of life
         st = self.state()
         self.assertAlmostEqual(st["alive_at"], time.time(), delta=30)
-        self.set_state(cycle_start=st["cycle_start"] - 2 * 3600)    # the run has been alive for 2 hours
+        st["progress"]["at"] = st["cycle_start"] - 2 * 3600
+        self.set_state(cycle_start=st["cycle_start"] - 2 * 3600, progress=st["progress"])   # alive for 2 hours
         self.assertEqual(self.run_("clock", self.root)[0], 0)
         self.assertAlmostEqual(time.time() - self.state()["cycle_start"], 2 * 3600, delta=30)
-        self.assertIn("HUMAN (this cycle's time budget is exhausted)", self.status())
+        self.assertIn("STALLED (no progress for 2.0 hours)", self.status())
         for role in ("worker", "advisor"):
             code, out, err = self.run_("clock", self.root, role=role)
             self.assertEqual(code, 4)

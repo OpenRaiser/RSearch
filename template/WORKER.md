@@ -2,6 +2,12 @@
 
 For the worker (`RSEARCH_ROLE=worker`) in {DIR} and its subagents. The goal documents are in {META}. Your advisor is `{ADVISOR}`. Read `OKR.md`, `STATUS.md`, `ADVISOR.md` and `.rsearch/LESSONS.md` before choosing a batch.
 
+Work within the authorized scope without seeking approval again for each step. Start with the shortest run that yields a real measurement; a plan, job ID or allocation is not output. If a change breaks a working service, check the original error, fix or roll back the change, and verify it before retrying.
+
+## Respond to an alert
+
+Read `health.alerts` in `{BIN}/rsearch-run {DIR} --status --json`. Check the current attempt, then claim the incident with `{BIN}/okr-check ack {DIR} ID --note "action or blocker" --recheck-min 15`. If the incident is stale, do not resubmit. An overdue check is a reason to look again, not an instruction to restart a job. Continue unrelated work while one lane is blocked.
+
 ## Run a batch
 
 ```
@@ -19,7 +25,7 @@ For the worker (`RSEARCH_ROLE=worker`) in {DIR} and its subagents. The goal docu
 
 ## Keep the record useful
 
-- In `{META}/JOURNAL.md`, maintain `## Next steps`, `## Dead ends`, `## Decisions` and `## Blockers`. Record assumptions, not full logs. Diagnose failures before retrying. Send blockers and ruled-out causes to `{ADVISOR}`; continue independent work within scope. Respect permission denials, HUMAN and pauses.
+- In `{META}/JOURNAL.md`, maintain `## Next steps`, `## Dead ends`, `## Decisions` and `## Blockers`. Record assumptions, not full logs. Diagnose failures before retrying. Send blockers and ruled-out causes to `{ADVISOR}` while continuing independent work within scope. Respect permission denials and explicit pauses (`--stop`); do not wait for a person.
 - Set timeouts for long commands. After resume, check `context` and job receipts before resubmitting anything.
 - Record verified lessons with `{BIN}/rsearch-search lesson {DIR} --title TITLE --rule RULE --kind success|failure --evidence REF` (choose one kind).
 - When `maintenance.due` is true, run one maintenance candidate in parallel and merge only after checks pass. Record it with `{BIN}/rsearch-search maintenance-complete {DIR} --note NOTE --evidence REF`. Move obsolete files with `{BIN}/rsearch-search trash {DIR} PATH --reason REASON` rather than deleting them; use `git worktree move` for linked worktrees.

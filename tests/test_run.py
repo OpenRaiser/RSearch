@@ -5,6 +5,7 @@ No real Claude Code session, no model, no network. Run:  python3.12 -B tests/tes
 import fcntl, hashlib, importlib.machinery, importlib.util, io, json, os, re, signal, subprocess, sys, tempfile
 import time, unittest
 from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -12,7 +13,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.realpath(os.path.join(HERE, "..", "bin"))
 RUN = os.path.join(BIN, "rsearch-run")
 FAKE = os.path.join(HERE, "fake_cli.py")
-BASE = os.environ.get("RUN_TEST_ROOT") or tempfile.mkdtemp(prefix="rsrun-tests-")
+BASE = os.environ.get("RUN_TEST_ROOT") or tempfile.gettempdir()
 os.makedirs(BASE, exist_ok=True)
 sys.path.insert(0, BIN)
 import rsearch_lib  # noqa: E402
@@ -54,8 +55,11 @@ def tree(top):
 class Case(unittest.TestCase):
     def prepare(self, status="WORKING", locked=True, recorded=True, extra_env=None, control_goal=True, config=None):
         """A project. recorded: the gate has recorded `status` (state.json). Otherwise the stand-in gate prints it."""
-        top = tempfile.mkdtemp(prefix=(self._testMethodName[:36] + "-"), dir=BASE)
+        tmp = tempfile.TemporaryDirectory(prefix=self._testMethodName[:36] + '-', dir=BASE)
+        self.addCleanup(tmp.cleanup)
+        top = tmp.name
         root, home = os.path.join(top, "run"), os.path.join(top, "home")
+        self.addCleanup(self.stop_sampler, root)
         os.makedirs(os.path.join(root, ".rsearch"))
         goal = "# OKR\n\n## KR1 x\n- check: `true`\n\n## Rules\n- budget: 2h\n"
         with open(os.path.join(root, ".rsearch" if control_goal else "", "OKR.md"), "w", encoding="utf-8") as f:
@@ -71,9 +75,21 @@ class Case(unittest.TestCase):
                     f.write(text)
         checker = os.path.join(top, "checker.py")
         with open(checker, "w", encoding="utf-8") as f:
-            f.write("import os, sys\n"
-                    "open(os.environ['FAKE_GATE_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n"
-                    "print('STATUS: ' + os.environ.get('FAKE_GATE_STATUS', 'WORKING'))\n")
+            f.write("""import os, sys, time
+from pathlib import Path
+if sys.argv[1] == 'supervise':
+    rt = Path(sys.argv[2]) / '.rsearch' / 'runtime'
+    assert sys.argv[3] == '--lock-fd' and os.path.samestat(os.fstat(int(sys.argv[4])), (rt/'watchdog.lock').stat())
+    with Path(os.environ['FAKE_GATE_LOG'] + '.samplers').open('a') as log:
+        print(os.getpid(), file=log)
+    end = time.monotonic() + 15
+    while rt.is_dir() and not (rt/'PAUSED').exists() and time.monotonic() < end:
+        time.sleep(.04)
+else:
+    with open(os.environ['FAKE_GATE_LOG'], 'a') as log:
+        print(' '.join(sys.argv[1:]), file=log)
+    print('STATUS: ' + os.environ.get('FAKE_GATE_STATUS', 'WORKING'))
+""")
         self.write_fake(top, {"sessions": [], "calls": [], "counters": {}, "next_id": 1})
         env = dict(BASE_ENV)
         env.update({"RSEARCH_HOME": home, "RSEARCH_OKR_CHECK": checker, "RSEARCH_CLI": "%s -B %s" % (sys.executable, FAKE),
@@ -84,6 +100,15 @@ class Case(unittest.TestCase):
         if locked and recorded:
             self.record(env, root, status)
         return top, root, env
+
+    def stop_sampler(self, root):
+        runtime = Path(root) / '.rsearch' / 'runtime'
+        if run.watcher_live(runtime):
+            (runtime / 'PAUSED').touch()
+            end = time.monotonic() + 5
+            while run.watcher_live(runtime):
+                self.assertLess(time.monotonic(), end, 'test sampler did not release its lease')
+                time.sleep(.04)
 
     def record(self, env, root, status):
         """What a check of the real gate leaves behind: the status in state.json."""
@@ -135,7 +160,9 @@ class Case(unittest.TestCase):
 
     def run_main(self, root, args, env):
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.dict(os.environ, env, clear=True), redirect_stdout(out), redirect_stderr(err):
+        # The process-level tests exercise the sampler. In-process CLI tests never detach a process.
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch.object(run, 'start_watchdog'), \
+                redirect_stdout(out), redirect_stderr(err):
             code = run.main([root] + list(args))
         return code, out.getvalue(), err.getvalue()
 
@@ -173,7 +200,10 @@ class Case(unittest.TestCase):
             with self.assertRaises(run.Fail):
                 run.check_status(ctx)
         with mock.patch.object(run, "run_checker", return_value=(1, "STATUS: HUMAN\n")):
-            self.assertEqual(run.check_status(ctx), "HUMAN")
+            with self.assertRaises(run.Fail):
+                run.check_status(ctx)
+        with mock.patch.object(run, "run_checker", return_value=(1, "STATUS: STALLED\n")):
+            self.assertEqual(run.check_status(ctx), "STALLED")
         with mock.patch.object(run, "run_checker", return_value=(0, "STATUS: DONE inside a reason\nSTATUS: WORKING\n")):
             self.assertEqual(run.check_status(ctx), "WORKING")
 
@@ -282,16 +312,20 @@ class Case(unittest.TestCase):
         self.assertEqual(data["status"], "REVIEW")
         self.assertEqual(self.checks(top), 1, self.gate_log(top))
 
-    def test_human_and_done_never_start_or_resume(self):
+    def test_done_never_starts_or_resumes_and_legacy_human_is_rechecked(self):
         for recorded in (True, False):
-            for status, expected in (("HUMAN", 3), ("DONE", 0)):
-                top, root, env = self.prepare(status=status, recorded=recorded)
-                for mode in ("--go", "--recover"):
-                    code, data, out = self.run_json(root, [mode], env)
-                    self.assertEqual(code, expected, out)
-                    self.assertEqual(data["status"], status)
-                self.assertEqual(self.counters(top), {})
-                self.assertFalse(os.path.exists(os.path.join(root, ".rsearch", "runtime", "sessions.json")))
+            top, root, env = self.prepare(status="DONE", recorded=recorded)
+            for mode in ("--go", "--recover"):
+                code, data, out = self.run_json(root, [mode], env)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(data["status"], "DONE")
+            self.assertEqual(self.counters(top), {})
+            self.assertFalse(os.path.exists(os.path.join(root, ".rsearch", "runtime", "sessions.json")))
+        # Legacy state.json with HUMAN is re-checked and auto-migrated instead of blocking on a human
+        top, root, env = self.prepare(status="HUMAN", extra_env={"FAKE_GATE_STATUS": "WORKING"})
+        data = self.go(root, env)
+        self.assertEqual((data["status"], self.checks(top)), ("WORKING", 1))
+        self.assertEqual([x["role"] for x in data["started"]], ["worker", "advisor"])
 
     def test_stalled_and_waiting_are_checked_again(self):
         # No working session runs checks there: only a check sees new advice or an outside result.
@@ -369,19 +403,96 @@ class Case(unittest.TestCase):
             self.assertIn("WORKING", data["messages"][0]["text"])
             self.assertEqual(self.calls(top, "resume"), [])
 
-    def test_a_blocked_session_is_left_for_a_person(self):
-        for values in ({"state": "blocked", "status": "waiting", "waitingFor": "permission"},
-                       {"state": "blocked", "status": None, "pid": None}):
-            top, root, env = self.prepare()
-            self.go(root, env)
-            self.set_session(top, root, "worker", **values)
-            code, data, out = self.run_json(root, ["--recover"], env)
-            self.assertEqual(code, 3, out)
-            self.assertIn("blocked", data["error"])
-            self.assertEqual((self.counters(top).get("resume"), self.counters(top).get("bg")), (None, 2))
-            code, data, out = self.run_json(root, ["--status"], env)        # the one who watches sees why
-            self.assertEqual((data["sessions"]["worker"]["state"], data["sessions"]["worker"]["waiting_for"]),
-                             ("blocked", values.get("waitingFor")))
+    def test_recovery_leaves_pending_native_requests_alone(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        runtime = Path(root) / '.rsearch' / 'runtime'
+        worker = runtime / 'settings-worker.json'
+        worker.unlink()  # staging would recreate this; not while the role is waiting for approval
+        for values in (dict(state='blocked', status='waiting', waitingFor='permission'),
+                       dict(state='done', status=None, pid=None, waitingFor='tool approval'),
+                       dict(state='pending_workspace_trust', status='busy', pid=12345, waitingFor=None)):
+            self.set_session(top, root, 'worker', **values)
+            for mode in ('--go', '--recover'):
+                code, data, out = self.run_json(root, [mode], env)
+                self.assertEqual(code, 1, out)
+                self.assertIn('pending native request', data['error'])
+                self.assertFalse(data['messages'])
+                self.assertFalse(worker.exists())
+            self.assertTrue(self.run_json(root, ['--status'], env)[1]['sessions']['worker']['pending_input'])
+        self.assertEqual((self.calls(top, 'stop'), self.calls(top, 'resume')), ([], []))
+        # In contrast a dead turn with no pending native request can be resumed, using its own UUID.
+        self.set_session(top, root, 'worker', state='blocked', status=None, pid=None, waitingFor=None)
+        code, data, out = self.run_json(root, ['--recover'], env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([x['action'] for x in data['started']], ['resumed', 'adopted'])
+        self.assertEqual((len(self.calls(top, 'resume')), len(self.calls(top, 'bg'))), (1, 2))
+
+    def test_reload_only_restarts_the_stale_role_and_tracks_a_replacement_id(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        old = self.manifest(root)['roles']
+        (Path(root) / '.rsearch/config.json').write_text(json.dumps({'workflow': {'size': 'small'}}))
+        code, data, out = self.run_json(root, ['--reload'], dict(env, FAKE_NATIVE_IGNORE_SESSION_ID='1'))
+        self.assertEqual(code, 0, out)
+        self.assertEqual([v['role'] for v in data['reloaded']], ['worker'])
+        self.assertEqual([x['action'] for x in data['started']], ['resumed', 'adopted'])
+        resume, = self.calls(top, 'resume')
+        self.assertEqual(resume['requested_session_id'], old['worker']['session_id'])
+        self.assertNotEqual(resume['actual_session_id'], resume['requested_session_id'])
+        roles = self.run_json(root, ['--status'], env)[1]['sessions']
+        self.assertEqual(roles['worker']['session_id'], resume['actual_session_id'])
+        self.assertEqual(roles['advisor']['session_id'], old['advisor']['session_id'])
+        self.assertEqual(roles['worker']['generated_policy']['live_settings'], 'launch_matched')
+        self.assertFalse(self.calls(top, 'stop')[0]['paused_present'])
+        self.assertFalse((Path(root) / '.rsearch/runtime/PAUSED').exists())
+        self.assertEqual(self.run_json(root, ['--reload'], env)[1]['reloaded'], [])
+        self.assertEqual((len(self.calls(top, 'stop')), len(self.calls(top, 'resume'))), (1, 1))
+
+    def test_launch_readback_ignores_old_process_and_foreign_replacement(self):
+        _, root, env = self.prepare()
+        with mock.patch.dict(os.environ, env, clear=True):
+            ctx = run.Ctx(root, run.load_config(root), run.Opts())
+            name = ctx.names['worker']
+            old = dict(row(name, root, 'old'), startedAt=100)
+            new = dict(row(name, root, 'new'), pid=54321, startedAt=110)
+            foreign = dict(new, cwd=os.path.dirname(root))
+            saved = dict(session_id='old')
+            history = [dict(old, **STOPPED), foreign]
+            with mock.patch.object(run, 'list_sessions', side_effect=[[old, foreign], history, history + [new]]) as native:
+                found = run.find_after_launch(ctx, 'worker', saved, [(old['pid'], old['startedAt'])])
+            self.assertEqual(native.call_count, 3)
+            self.assertEqual((found['pid'], saved['session_id']), (54321, 'new'))
+
+    def test_only_owner_reload_can_discard_an_obsolete_question(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        self.set_session(top, root, 'worker', status='waiting', waitingFor='AskUserQuestion')
+        code, data, out = self.run_json(root, ['--recover'], env)
+        self.assertEqual(code, 1, out)
+        self.assertIn('--reload', data['error'])
+        for role_env in (dict(RSEARCH_ROLE='advisor', RSEARCH_DIR=root), dict(RSEARCH_ROLE='worker'), dict(RSEARCH_RUN='nested')):
+            self.assertEqual(self.run_json(root, ['--reload'], dict(env, **role_env))[0], 2)
+        self.assertFalse(self.calls(top, 'stop'))
+        code, data, out = self.run_json(root, ['--reload'], env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual([x['role'] for x in data['reloaded']], ['worker'])
+        self.assertEqual(len(self.calls(top, 'resume')), 1)
+
+    def test_reload_preserves_approvals_and_custom_files(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        custom = Path(root) / '.rsearch/runtime/advisor-brief.md'
+        custom.write_text('operator changes')
+        for wait, state in [('tool approval for AskUserQuestion', 'blocked'), ('AskUserQuestion', 'pending_workspace_trust')]:
+            self.set_session(top, root, 'worker', status='waiting', state=state, waitingFor=wait)
+            code, data, out = self.run_json(root, ['--reload'], env)
+            self.assertEqual(code, 1, out)
+            self.assertIn('pending native request', data['error'])
+            self.assertIn('locally edited', data['error'])
+            self.assertEqual(data['reloaded'], [])
+        self.assertEqual(custom.read_text(), 'operator changes')
+        self.assertFalse(self.calls(top, 'stop') or self.calls(top, 'resume'))
 
     def test_recovery_has_no_limit(self):
         top, root, env = self.prepare()
@@ -408,7 +519,7 @@ class Case(unittest.TestCase):
         marker = os.path.join(root, ".rsearch", "runtime", "PAUSED")
         self.assertTrue(os.path.exists(marker))
         calls_before = len(self.calls(top))
-        for mode in ("--recover", "--wait"):
+        for mode in ("--recover", "--reload", "--wait"):
             code, data, out = self.run_json(root, [mode], env)
             self.assertEqual(code, 3, out)
             self.assertTrue(data["paused"])
@@ -421,7 +532,7 @@ class Case(unittest.TestCase):
 
     def test_recover_starts_nothing_that_this_project_never_started(self):
         top, root, env = self.prepare()
-        for mode in ("--recover", "--wait"):
+        for mode in ("--recover", "--reload", "--wait"):
             code, data, out = self.run_json(root, [mode], env)
             self.assertEqual(code, 1, out)
             self.assertIn("--go", data["error"])
@@ -434,7 +545,7 @@ class Case(unittest.TestCase):
             self.set_session(top, root, role, **STOPPED)
         home = os.path.join(env["RSEARCH_HOME"], "runs", root_hash(root))
         os.rename(os.path.join(home, "current"), os.path.join(home, "current.moved"))     # the locked version is gone
-        for mode in ("--go", "--recover", "--wait"):
+        for mode in ("--go", "--recover", "--reload", "--wait"):
             code, data, out = self.run_json(root, [mode], env)
             self.assertEqual(code, 2, (mode, out))
             self.assertIn("nothing is locked", data["error"])
@@ -496,6 +607,9 @@ class Case(unittest.TestCase):
         top, root, env = self.prepare(extra_env={"FAKE_NATIVE_LIST_SHAPE": "object"})
         self.go(root, env)
         self.assertEqual(self.counters(top).get("bg"), 2)
+        with mock.patch.object(run, 'cli', return_value='{"diagnostics": []}'):
+            with self.assertRaisesRegex(run.Fail, 'unknown JSON shape'):
+                run.list_sessions(None)
 
     def test_only_the_sessions_of_this_project_are_stopped(self):
         top, root, env = self.prepare()
@@ -514,15 +628,28 @@ class Case(unittest.TestCase):
         stops = self.calls(top, "stop")
         self.assertTrue(all(c.get("paused_present") is True for c in stops), stops)     # PAUSED was written first
 
-    def test_two_sessions_with_our_name_are_not_touched(self):
+    def test_two_live_sessions_with_our_name_are_not_touched_but_dead_history_picks_live(self):
         top, root, env = self.prepare()
         self.go(root, env)
         self.patch_fake(top, lambda d: d["sessions"].append(row(names(root)["worker"], root, "twin-uuid", native_id="50")))
-        self.set_session(top, root, "worker", **STOPPED)
         code, data, out = self.run_json(root, ["--recover"], env)
         self.assertEqual(code, 1, out)
-        self.assertIn("more than one session", data["error"])
+        self.assertIn("more than one live session", data["error"])
         self.assertEqual(self.counters(top).get("resume"), None)
+        # If the older entry is dead and only one live entry remains, pick the unique live entry cleanly
+        def kill_first(d):
+            for s in d["sessions"]:
+                if s["name"] == names(root)["worker"] and s["sessionId"] != "twin-uuid":
+                    s.update(STOPPED)
+        self.patch_fake(top, kill_first)
+        # A retained dead row can even share the short native ID. Don't let it hide the live process.
+        self.patch_fake(top, lambda d: d['sessions'].append(dict(row(names(root)['worker'], root, 'history', native_id='50'), **STOPPED)))
+        code, data, out = self.run_json(root, ["--status"], env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual((data["sessions"]["worker"]["live"], data["sessions"]["worker"]["session_id"]), (True, "twin-uuid"))
+        code, data, out = self.run_json(root, ["--recover"], env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.manifest(root)["roles"]["worker"]["session_id"], "twin-uuid")
 
     def test_the_session_id_that_the_cli_chose_is_kept(self):
         top, root, env = self.prepare(extra_env={"FAKE_NATIVE_IGNORE_SESSION_ID": "1"})
@@ -628,13 +755,22 @@ class Case(unittest.TestCase):
                              (home, real, root_hash(root)))
             self.assertEqual(s["worktree"], {"bgIsolation": "none"})
             self.assertEqual(s["permissions"]["allow"], [])
-            self.assertEqual(s["permissions"]["deny"][:4], ["Bash(rm *)", "Bash(rmdir *)", "Bash(git clean *)",
-                                                            "Bash(git reset --hard *)"])
+            self.assertEqual(s["permissions"]["deny"][:5], ["Bash(rm *)", "Bash(rmdir *)", "Bash(git clean *)",
+                                                            "Bash(git reset --hard *)", "AskUserQuestion"])
             self.assertIn('"permissionDecision": "allow"', s["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
             text = json.dumps(s)
             for word in ("defaultMode", "bypassPermissions", "crossSessionInbound", "hasTrustDialogAccepted", "RSEARCH_RUN_ROLE"):
                 self.assertNotIn(word, text)
             self.assertIn("okr-check hook start --dir " + real, s["hooks"]["SessionStart"][0]["hooks"][0]["command"])
+            for event in ('Stop', 'SessionStart'):
+                wakes = [h for g in s['hooks'][event] for h in g['hooks'] if h.get('asyncRewake')]
+                self.assertEqual(len(wakes), 1)
+                self.assertIn('okr-check hook wake --dir ' + real, wakes[0]['command'])
+            alert, = s['hooks']['PostToolUse'][0]['hooks']
+            self.assertIn('okr-check hook alert --dir ' + real, alert['command'])
+            # No alert file: even a missing interpreter must not interfere with a normal tool call.
+            self.assertEqual(subprocess.run(['/bin/sh', '-c', alert['command'].replace(sys.executable, '/absent')],
+                                            stdin=subprocess.DEVNULL, timeout=3).returncode, 0)
         worker, advisor = settings["worker"], settings["advisor"]
         self.assertTrue(worker["ultracode"])
         self.assertEqual(worker["workflowSizeGuideline"], "unrestricted")
@@ -643,14 +779,74 @@ class Case(unittest.TestCase):
         self.assertIn("okr-check hook stop --dir " + real, stop)
         self.assertIn("exit 2", stop)
         control = os.path.join(real, ".rsearch")
-        self.assertEqual(worker["permissions"]["deny"][4:], [
+        self.assertEqual(worker["permissions"]["deny"][5:], [
             "Edit(/%s/**)" % home, "Edit(/%s/OKR.md)" % control, "Edit(/%s/STATUS.md)" % control,
             "Edit(/%s/ADVISOR.md)" % control, "Edit(/%s/evidence/**)" % control, "Edit(/%s/.claude/rules/rsearch.md)" % real])
-        self.assertEqual(len(advisor["permissions"]["deny"]), 4)
+        self.assertEqual(len(advisor["permissions"]["deny"]), 5)
         for key in ("ultracode", "workflowSizeGuideline"):
             self.assertNotIn(key, advisor)
-        self.assertNotIn("Stop", advisor["hooks"])
+        self.assertNotIn('hook stop', str(advisor['hooks']['Stop']))
         self.assertIn("--brief", advisor["hooks"]["SessionStart"][0]["hooks"][0]["command"])
+
+    def test_only_proven_generated_policy_is_staged(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        meta = Path(root) / '.rsearch'
+        runtime = meta / 'runtime'
+        worker = runtime / 'settings-worker.json'
+        manifest = runtime / 'sessions.json'
+        # A pre-sampler installation has no receipts. An exact public settings rendering is known.
+        old = self.manifest(root)
+        for record in old['roles'].values():
+            del record['generated_policy']
+        manifest.write_text(json.dumps(old))
+        with mock.patch.dict(os.environ, env, clear=True):
+            ctx = run.Ctx(root, run.load_config(root), run.Opts())
+            settings = run.settings_for(ctx, 'worker', monitored=False)
+        worker.write_text(json.dumps(settings, ensure_ascii=False, indent=1, sort_keys=True) + '\n')
+        self.assertEqual(self.run_json(root, ['--status'], env)[1]['sessions']['worker']['generated_policy']
+                         ['files']['settings']['state'], 'drift')
+        code, data, out = self.run_json(root, ['--recover'], env)
+        self.assertEqual(code, 0, out)
+        self.assertIn('controlled reload', data['messages'][0]['text'])
+        self.assertIn('PostToolUse', json.loads(worker.read_text())['hooks'])
+        before = tree(root)
+        with mock.patch.object(run, 'now', return_value='next poll'):
+            self.assertEqual(self.run_json(root, ['--recover'], env)[1]['messages'], [])
+            status = self.run_json(root, ['--status'], env)[1]['sessions']['worker']
+        self.assertEqual(status['generated_policy']['live_settings'], 'reload_required')
+        self.assertEqual(tree(root), before)  # not even mtime changes on a repeat recovery
+        # With receipts, real config drift is managed. Hand-edited settings, even on a dead role, aren't.
+        (meta / 'config.json').write_text(json.dumps({'workflow': {'size': 'small'}}))
+        self.assertEqual(self.run_json(root, ['--recover'], env)[0], 0)
+        self.assertEqual(json.loads(worker.read_text())['workflowSizeGuideline'], 'small')
+        worker.write_text('{"permissions": {"deny": ["Edit"]}}\n')
+        before = worker.read_bytes()
+        self.set_session(top, root, 'worker', **STOPPED)
+        code, data, out = self.run_json(root, ['--recover'], env)
+        self.assertEqual(code, 1, out)
+        self.assertIn('locally edited', data['error'])
+        self.assertEqual(worker.read_bytes(), before)
+        self.assertEqual((self.calls(top, 'stop'), self.calls(top, 'resume')), ([], []))
+
+    def test_unrecognized_or_linked_documents_do_not_get_replaced(self):
+        top, root, env = self.prepare()
+        external = Path(top) / 'other rules'
+        external.mkdir()
+        (external / 'rsearch.md').write_text('owner rules')
+        (Path(root) / '.claude').mkdir()
+        (Path(root) / '.claude' / 'rules').symlink_to(external)
+        runtime = Path(root) / '.rsearch' / 'runtime'
+        runtime.mkdir()
+        (runtime / 'advisor-brief.md').write_text('custom brief')
+        code, data, out = self.run_json(root, ['--go'], env)
+        self.assertEqual(code, 1, out)
+        self.assertIn('symbolic link', data['error'])
+        self.assertIn('locally edited', data['error'])
+        self.assertFalse(self.calls(top, 'bg'))
+        self.assertEqual((external / 'rsearch.md').read_text(), 'owner rules')
+        self.assertEqual((runtime / 'advisor-brief.md').read_text(), 'custom brief')
+        self.assertEqual(list(runtime.glob('settings-*.json')), [])
 
     def test_the_stop_hook_as_it_is_written_into_the_settings(self):
         top, root, env = self.prepare(recorded=False, locked=False)
@@ -795,6 +991,68 @@ class Case(unittest.TestCase):
         self.assertTrue(os.path.exists(os.path.join(root, ".rsearch", "runtime", "PAUSED")))
         self.assertEqual(self.counters(top).get("stop"), None)
 
+    def test_owner_starts_one_detached_sampler_and_advisor_never_starts_it(self):
+        top, root, env = self.prepare()
+        self.go(root, env)  # in-process fixture: sessions exist; no sampler yet
+        starts = Path(env['FAKE_GATE_LOG'] + '.samplers')
+
+        def invoke(mode, extra=None):
+            p = subprocess.run([sys.executable, '-B', RUN, root, mode, '--json'], cwd=root, env=env | (extra or {}),
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=8)
+            self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+            return json.loads(p.stdout)
+
+        self.assertFalse(invoke('--recover', {'RSEARCH_ROLE': 'advisor', 'RSEARCH_DIR': root})['watchdog_live'])
+        self.assertFalse(starts.exists())
+        self.assertTrue(invoke('--recover')['watchdog_live'])
+        self.assertTrue(invoke('--go')['watchdog_live'])
+        self.assertTrue(invoke('--status')['watchdog']['live'])
+        self.assertEqual(len(starts.read_text().splitlines()), 1)
+        self.stop_sampler(root)
+        self.assertTrue(invoke('--go')['watchdog_live'])  # new owner go replaces the exited sampler
+        self.assertTrue(invoke('--recover')['watchdog_live'])
+        self.assertEqual(len(set(starts.read_text().splitlines())), 2)
+        self.assertEqual((len(self.calls(top, 'bg')), self.calls(top, 'resume'), self.calls(top, 'stop')), (2, [], []))
+        self.assertTrue(all(c['argv'] == ['agents', '--json', '--all'] for c in self.calls(top, 'agents')))
+
+    def test_wait_reports_independent_lane_observations_without_a_gate_check(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        home = Path(env['RSEARCH_HOME']) / 'runs' / root_hash(root)
+        now = time.time()
+        state = dict(last_status='WORKING', cycle=1, cycle_start=now-7200, progress={'at': now, 'what': 'advice'})
+        (home / 'state.json').write_text(json.dumps(state))
+        lanes = {k: dict(contract=[k, None, True], since=t, best=value, value=value, met=False, title=k,
+                         sampled_at=now, detail='local receipt', wait=False)
+                 for k, t, value in [('KR1', now-7200, 0), ('KR2', now, 3)]}
+        (home / 'output-health.json').write_text(json.dumps(dict(cycle=1, version=1, cycle_start=state['cycle_start'],
+                                                                 lanes=lanes, checked_at=now)))
+        before = tree(root), tree(home)
+        code, status, out = self.run_json(root, ['--status'], env)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(status['health']['lanes']['KR2']['value'], 3)
+        self.assertEqual([a['kr'] for a in status['health']['alerts']], ['KR1'])
+        self.assertEqual(status['watchdog'], dict(last_check_at=now, live=False, wake_armed={'worker': False, 'advisor': False}))
+        self.assertIsNone(status['last_real_progress'])  # advice isn't output
+        self.assertEqual((tree(root), tree(home)), before)
+        listed = len(self.calls(top, 'agents'))
+        p = self.popen(root, ['--wait'], env)
+        try:
+            end = time.monotonic() + 5
+            while len(self.calls(top, 'agents')) == listed:
+                self.assertLess(time.monotonic(), end, 'wait never observed the sessions')
+                time.sleep(.04)
+            self.record(env, root, 'DONE')
+            out, _ = p.communicate(timeout=5)
+        finally:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+        self.assertEqual(p.returncode, 0, out)
+        self.assertIn('NO_OUTPUT KR1', out)
+        self.assertNotIn('NO_OUTPUT KR2', out)
+        self.assertEqual((self.checks(top), self.calls(top, 'resume')), (0, []))
+
     def test_wait_ends_with_the_goal_and_runs_no_check(self):
         top, root, env = self.prepare()
         self.go(root, env)
@@ -811,6 +1069,30 @@ class Case(unittest.TestCase):
         self.assertIn("DONE", out)
         self.assertEqual((self.counters(top).get("stop"), self.checks(top)), (None, 0))
 
+    def test_status_reports_real_progress_and_scored_candidates(self):
+        top, root, env = self.prepare()
+        self.go(root, env)
+        state_path = os.path.join(env["RSEARCH_HOME"], "runs", root_hash(root), "state.json")
+        with open(state_path, "w", encoding="utf-8") as f:
+            json.dump({"last_status": "WORKING",
+                       "real_progress": {"number": 1, "at": time.time() - 90 * 60, "what": "KR1 70 -> 72"}}, f)
+        meta = Path(root) / '.rsearch'
+        for name in ('candidates', 'batches'):
+            (meta / name).mkdir()
+        spec = {'objective': {'maximize': 'quality'}, 'search_space': {'recipe': ['base']}}
+        (meta / 'batches' / 'batch.json').write_text(json.dumps({'search_spec': {'text': json.dumps(spec)}}))
+        for name, receipt in (('a', {'status': 'completed', 'rows': [{'id': 'KR1', 'value': 0}]}),
+                              ('b', {'status': 'completed', 'rows': []}), ('c', {'status': 'running'})):
+            (meta / 'candidates' / f'{name}.json').write_text(json.dumps({'id': name, 'batch_id': 'batch'}))
+            directory = meta / 'candidate-evidence' / name
+            directory.mkdir(parents=True)
+            (directory / 'eval.json').write_text(json.dumps(receipt))
+        code, data, out = self.run_json(root, ["--status"], env)
+        self.assertEqual(code, 0, out)
+        self.assertAlmostEqual(data["real_progress_quiet_minutes"], 90, delta=0.5)
+        self.assertEqual(data["scored_candidates"], 1)
+        self.assertEqual(data["last_real_progress"], "KR1 70 -> 72")
+
     def test_wait_starts_again_what_dies_and_goes_on_after_an_error(self):
         top, root, env = self.prepare()
         self.go(root, env)
@@ -822,7 +1104,8 @@ class Case(unittest.TestCase):
                 time.sleep(0.1)
             self.assertGreaterEqual(len(self.calls(top, "resume")), 3, "wait gave up after a failed start")
             self.assertIsNone(p.poll())
-            self.record(env, root, "HUMAN")
+            with open(os.path.join(root, ".rsearch", "runtime", "PAUSED"), "w", encoding="utf-8") as f:
+                f.write("paused\n")
             out, _ = p.communicate(timeout=10)
         finally:
             if p.poll() is None:
