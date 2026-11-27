@@ -1,147 +1,231 @@
-"""Track output independently for each monitored KR. Acceptance remains the gate's decision."""
+"""Run health, separate from acceptance. One clock per locked output, never per message/process.
+
+Acceptance owns state.json; the sampler owns a separate snapshot so even a slow acceptance
+check cannot delay failure detection. Rendering health never runs a check or changes a clock.
+"""
 import fcntl
-import hashlib
 import json
 import os
 import time
 from contextlib import contextmanager
-from pathlib import Path
 
-from rsearch_io import read_json, read_text, write_text
+from rsearch_io import read_json, read_text, sha256_text, write_text
 from rsearch_lib import control_dir, finite_number, gate, run_home
 
 NO_OUTPUT_SECONDS = 3600
-REPAIR_SECONDS = 900
+REPAIR_SECONDS = 15 * 60
 PROBE_TIMEOUT = 5
 FALLBACK_SAMPLE_SECONDS = 600
+DEFAULT_GUARD_INTERVAL = 300
 ALERT_FILE = 'watchdog-alert.json'
-EXECUTIONS = {'observed', 'queued', 'running', 'succeeded', 'failed', 'blocked', 'unknown'}
+_MAX_TRACKED_KEYS = 64
 
 
-def snapshot_path(root):
-    return Path(run_home(root)) / 'output-health.json'
-
-
-def read_snapshot(root):
-    snap = read_json(snapshot_path(root), limit=4 << 20) or {}
-    required = {'cycle', 'cycle_start', 'version', 'checked_at', 'lanes'}
-    if required - snap.keys() or not isinstance(snap['lanes'], dict):
-        return {}
-    return snap
+def _trim_dict(mapping, limit=_MAX_TRACKED_KEYS):
+    while len(mapping) > limit:
+        mapping.pop(next(iter(mapping)))
 
 
 def track_lanes(state, krs, at):
-    active = [kr for kr in krs if not kr['closed']]
-    explicit = [kr for kr in active if kr['signal']]
+    """Explicit signals select the outputs to monitor. Old goals retain per-KR fallback."""
+    explicit = any(kr.get('signal') and not kr['closed'] for kr in krs)
     prior = state.get('lanes', {})
     lanes = {}
-    for kr in explicit or active:
-        contract = [kr['signal'] or kr['check'], kr['target'], bool(kr['signal'])]
-        lane = prior.get(kr['id'], {})
+    for kr in krs:
+        if kr['closed'] or (explicit and not kr.get('signal')):
+            continue
+        key = kr['id']
+        contract = [kr.get('signal') or kr['check'], kr['target'], bool(kr.get('signal'))]
+        lane = prior.get(key, {})
         if lane.get('contract') != contract:
             start = at if 'lanes' in state else state.get('cycle_start', at)
-            lane = dict(contract=contract, since=start, best=None, value=None, sampled_at=None, detail='', met=False)
-        lane.update(title=kr['text'], wait=kr['wait'])
-        lanes[kr['id']] = lane
+            lane = {'contract': contract, 'since': start, 'best': None, 'sampled_at': None, 'value': None, 'detail': ''}
+        lane.update(title=kr['text'], wait=kr['wait'], met=lane.get('met', False))
+        lanes[key] = lane
     state['lanes'] = lanes
     return lanes
 
 
-def observe(lane, value, detail, at, improved, *, met=False):
+def track_guards(state, guards, at):
+    """Track continuous operational SLA guards separately from terminal KRs."""
+    prior = state.get('guards', {})
+    tracked = {}
+    for g in guards or ():
+        if g.get('closed'):
+            continue
+        key = g['id']
+        contract = [g['check'], g.get('target'), g.get('severity', 'alarm'), g.get('interval', DEFAULT_GUARD_INTERVAL)]
+        rec = prior.get(key, {})
+        if rec.get('contract') != contract:
+            rec = {'contract': contract, 'sampled_at': None, 'value': None, 'met': True,
+                   'breach_since': None, 'detail': ''}
+        rec.update(title=g['text'], target=g.get('target'), severity=g.get('severity', 'alarm'),
+                   interval=g.get('interval', DEFAULT_GUARD_INTERVAL))
+        tracked[key] = rec
+    if tracked or 'guards' in state:
+        state['guards'] = tracked
+    return tracked
+
+
+def observe_guard(rec, value, met, detail, at):
+    rec.update(value=value, met=bool(met), detail=(detail or '')[:360], sampled_at=at)
+    if met:
+        rec['breach_since'] = None
+    elif rec.get('breach_since') is None:
+        rec['breach_since'] = at
+
+
+def observe(lane, value, detail, at, improved, *, met=False, touch_since=False):
+    """Only real forward progress (or first attainment) resets the lane's quiet clock.
+    The first reading is a baseline, not proof that the value changed just now.
+    """
+    best = lane['best']
     if improved or (met and not lane['met']):
-        if lane['best'] is not None or met:
+        if best is not None or met:
             lane['since'] = at
         lane['best'] = value
+    elif touch_since:
+        lane['since'] = at
     lane.update(value=value, detail=detail, sampled_at=at)
 
 
-def parse_signal(line):
-    data = json.loads(line) if line.startswith('{') else {'count': line}
-    phase = data.get('state', 'observed')
-    if phase not in EXECUTIONS:
-        raise ValueError('unrecognized execution state')
-    count = finite_number(data.get('count'))
-    detail = str(data.get('detail') or '')[:360]
-    unknown = 'count' in data and data['count'] is None and detail
-    if (count is None and not unknown) or (count is not None and (count < 0 or phase == 'unknown')):
-        raise ValueError('expected a nonnegative count, or null with a reason')
-    fields = {}
-    for key in ('attempt', 'evidence', 'stage', 'scope'):
-        value = data.get(key)
-        fields[key] = value.strip()[:360] if isinstance(value, str) else ''
-    if phase not in ('observed', 'unknown') and not (fields['attempt'] and fields['evidence']):
-        raise ValueError('execution state requires an attempt ID and an evidence reference')
-    metrics = data.get('metrics', {})
-    if not isinstance(metrics, dict) or len(metrics) > 32 or any(
-            len(k) > 80 or (v is not None and (finite_number(v) is None or float(v) < 0)) for k, v in metrics.items()):
-        raise ValueError('metrics must be named nonnegative numbers or null')
-    return dict(fields, execution=phase, count=count, detail=detail, metrics=metrics, timestamp=finite_number(data.get('since')))
-
-
-def unknown_reading(lane, reason, at):
-    lane.update(execution='unknown', value=None, detail=reason[:360], sampled_at=at, evidence='', metrics={})
-    lane.setdefault('unknown_since', at)
-
-
-def resolved_fault(fault, data, when, advanced):
-    phase = data['execution']
-    same_attempt = data['attempt'] == fault['attempt']
-    same_scope = data['scope'] == fault.get('scope', '')
+def _fault_cleared(fault, phase, attempt, scope, when, value, advanced):
+    """Clear a fault on a newer replacement attempt, a newer running/succeeded transition,
+    same-attempt completion, or strictly higher verified output in the same scope."""
     newer = when is not None and when > fault['since']
-    if newer and phase in ('queued', 'running', 'succeeded') and not same_attempt:
+    if phase in ('queued', 'running', 'succeeded') and attempt != fault['attempt'] and newer:
         return True
-    if not same_scope or (data['attempt'] and not same_attempt):
-        return False
-    if same_attempt and (phase == 'succeeded' or (phase == 'running' and newer)):
+    if phase in ('running', 'succeeded') and (newer or (phase == 'succeeded' and attempt == fault['attempt'])):
         return True
-    baseline, value = fault.get('value'), data['count']
-    increased = advanced or (value is not None and baseline is not None and value > baseline)
-    return fault['state'] == 'failed' and phase in ('observed', 'running') and increased
+    same_scope = scope == fault.get('scope', '')
+    return same_scope and (advanced or (value is not None and fault.get('value') is not None and value > fault['value']))
 
 
-def apply_signal(lane, data, at):
-    timestamp, phase, attempt = data['timestamp'], data['execution'], data['attempt']
-    when = timestamp if timestamp is not None and 0 < timestamp <= at else None
-    if when is not None and when < lane.get('receipt_at', 0):
+def _parse_waiting_on(raw):
+    if raw is None:
+        return []
+    items = [raw] if isinstance(raw, str) else (list(raw) if isinstance(raw, list) else [])
+    return [x.strip() for x in items if isinstance(x, str) and x.strip()][:8]
+
+
+def apply_signal(lane, line, detail, at, code):
+    """Apply a locked probe's counter or structured execution receipt to a lane."""
+    try:
+        if code:
+            raise ValueError('timeout' if code == 124 else f'exit {code}')
+        data = json.loads(line) if line.startswith('{') else {'count': line}
+
+        def field(key):
+            v = data.get(key)
+            return v.strip()[:360] if isinstance(v, str) else ''
+
+        phase = data.get('state', 'observed')
+        if phase not in ('observed', 'queued', 'running', 'succeeded', 'failed', 'blocked', 'unknown'):
+            raise ValueError('unknown execution state')
+        value = finite_number(data.get('count'))
+        unknown = 'count' in data and data['count'] is None and bool(field('detail'))
+        if (value is None and not unknown) or (value is not None and (value < 0 or phase == 'unknown')):
+            raise ValueError('signal needs a nonnegative count or an explained unknown (count: null)')
+        attempt, receipt = field('attempt'), field('evidence')
+        if phase not in ('observed', 'unknown') and not (attempt and receipt):
+            raise ValueError('execution state needs attempt and evidence')
+        metrics = data.get('metrics', {})
+        if not isinstance(metrics, dict) or len(metrics) > 32 or any(
+            len(k) > 80 or (v is not None and (finite_number(v) is None or float(v) < 0)) for k, v in metrics.items()
+        ):
+            raise ValueError('metrics must be named nonnegative counts or null')
+        waiting_on = _parse_waiting_on(data.get('waiting_on'))
+    except (TypeError, ValueError) as exc:
+        lane.update(sampled_at=at, value=None, execution='unknown', source='', metrics={}, invalid=True,
+                    detail=(detail or str(exc))[:360])
+        lane.setdefault('unknown_since', at)
         return False
-    scope, value = data['scope'], data['count']
+
+    # Receipt time is the platform transition time, never the time a JSON file was rewritten.
+    when = finite_number(data.get('since'))
+    when = when if when is not None and 0 < when <= at else None
+    if when is not None and when < lane.get('last_receipt_at', 0):
+        return False
+
+    scope = field('scope')
     if scope != lane.get('scope', ''):
-        bests = lane.setdefault('scope_bests', {})
-        bests[lane.get('scope', '')] = lane['best']
-        lane['best'] = bests.get(scope)
-    best = lane['best']
-    advanced = value is not None and best is not None and value > best
-    observe(lane, value, data['detail'], at, value is not None and (best is None or advanced))
-    lane.update({k: data[k] for k in ('scope', 'stage', 'execution', 'evidence', 'metrics')})
+        marks = lane.setdefault('scope_bests', {})
+        marks[lane.get('scope', '')] = lane['best']
+        lane['best'] = marks.get(scope)
+
+    lane.update(stage=field('stage'), scope=scope, metrics=metrics, execution=phase, source=receipt,
+                waiting_on=waiting_on, invalid=False)
+    old = lane['best']
+    value_advanced = value is not None and old is not None and value > old
+
+    # Per-attempt high-water mark so multi-arm runs (e.g. arm 2 stepping 0->10 after arm 1 reached 172)
+    # count as real forward output without turning a queued 0-step restart into false progress.
+    attempt_advanced = False
+    if attempt and value is not None:
+        abests = lane.setdefault('attempt_bests', {})
+        akey = f'{scope}\0{attempt}'
+        prev_a = abests.get(akey)
+        if prev_a is not None and value > prev_a:
+            attempt_advanced = True
+        abests[akey] = max(prev_a, value) if prev_a is not None else value
+        _trim_dict(abests)
+
+    # Per-metric high-water marks so multi-stage counters (e.g. judged rising after inferred plateaus) advance.
+    metric_advanced = False
+    if metrics:
+        mbests = lane.setdefault('metric_bests', {})
+        for mk, mv in metrics.items():
+            mval = finite_number(mv)
+            if mval is None:
+                continue
+            mkey = f'{scope}\0{attempt}\0{mk}'
+            prev_m = mbests.get(mkey)
+            if prev_m is not None and mval > prev_m:
+                metric_advanced = True
+            mbests[mkey] = max(prev_m, mval) if prev_m is not None else mval
+        _trim_dict(mbests)
+
+    advanced = value_advanced or attempt_advanced or metric_advanced
+    observe(lane, value, field('detail') or detail, at,
+            value is not None and (old is None or value_advanced),
+            touch_since=advanced)
     if value is None:
         lane.setdefault('unknown_since', at)
     else:
         lane.pop('unknown_since', None)
-    fault = lane.get('fault') or {}
+
+    fault = lane.get('fault')
     if phase in ('failed', 'blocked'):
-        same = (fault.get('attempt'), fault.get('state')) == (attempt, phase)
-        start = fault['since'] if same else when or at
-        lane['fault'] = dict(state=phase, since=start, attempt=attempt, scope=scope, value=value,
-                             evidence=data['evidence'], detail=data['detail'])
-        lane['receipt_at'] = start
+        since = when or at
+        if fault and fault['attempt'] == attempt and fault['state'] == phase:
+            since = fault['since']
+        lane['fault'] = dict(state=phase, since=since, attempt=attempt, scope=scope, value=value,
+                             evidence=receipt, detail=field('detail') or detail or 'see raw receipt')
+        lane['last_receipt_at'] = since
     elif fault:
-        if resolved_fault(fault, data, when, advanced):
+        if _fault_cleared(fault, phase, attempt, scope, when, value, advanced):
             lane.pop('fault')
-            lane['receipt_at'] = when or at
-    elif when is not None and phase != 'observed':
-        lane['receipt_at'] = when
+            lane['last_receipt_at'] = when or at
+    elif phase != 'observed' and when is not None:
+        lane['last_receipt_at'] = when
     if attempt:
         lane['attempt'] = attempt
     return advanced
 
 
-def observed_state(root, state, *, snapshot=None):
-    """Overlay the sampler's snapshot without overwriting newer acceptance results."""
-    snap = read_snapshot(root) if snapshot is None else snapshot
+def snapshot_path(root):
+    return os.path.join(run_home(root), 'output-health.json')
+
+
+def observed_state(root, state, snap=None):
+    """Overlay independent probe results on the last gate check for the same cycle."""
+    if snap is None:
+        snap = read_json(snapshot_path(root), {})
     if not snap or snap.get('cycle') != state.get('cycle'):
         return state
-    saved = snap['lanes']
-    base = state.get('lanes', saved if snap['version'] == gate(root)[1] else {})
+    current = dict(state)
+    saved = snap.get('lanes', {})
+    base = state.get('lanes', saved if snap.get('version') == gate(root)[1] else {})
     lanes = dict(base)
     gap = max(0, state.get('cycle_start', 0) - snap['cycle_start'])
     for key, lane in base.items():
@@ -150,99 +234,184 @@ def observed_state(root, state, *, snapshot=None):
             continue
         if not lane['contract'][2] and (lane['sampled_at'] or 0) > (sample['sampled_at'] or 0):
             continue
-        since = sample['since'] + min(gap, max(0, state.get('clock_at', 0) - sample['since']))
+        since = sample['since'] + min(gap, max(0., state.get('clock_at', 0) - sample['since']))
         lanes[key] = dict(sample, since=max(lane['since'], since), met=lane['met'] if lane['contract'][2] else sample['met'])
-    result = dict(state, lanes=lanes, alerted=snap.get('alerted', {}), watchdog_checked_at=snap['checked_at'])
+    current.update(lanes=lanes, alerted=snap.get('alerted', {}), watchdog_checked_at=snap.get('checked_at'))
+
+    saved_guards = snap.get('guards', {})
+    if saved_guards or state.get('guards'):
+        base_g = state.get('guards', saved_guards if snap.get('version') == gate(root)[1] else {})
+        guards = dict(base_g)
+        for key, rec in base_g.items():
+            sample = saved_guards.get(key)
+            if sample and sample.get('contract') == rec.get('contract') and (sample.get('sampled_at') or 0) >= (rec.get('sampled_at') or 0):
+                guards[key] = dict(sample)
+        current['guards'] = guards
+
     latest = snap.get('latest_signal') or {}
-    for key in ('real_progress', 'progress'):
-        if latest.get('at', 0) > (result.get(key) or {}).get('at', 0):
-            result[key] = latest
-    return result
+    if latest.get('at', 0) > (state.get('real_progress') or {}).get('at', 0):
+        current['real_progress'] = latest
+        if latest['at'] > (state.get('progress') or {}).get('at', 0):
+            current['progress'] = latest
+    return current
 
 
-ACTIONS = {
-    'SIGNAL_UNKNOWN': 'Check the receipt source. Missing evidence is not a reason to resubmit.',
-    'BLOCKED': 'Record the dependency and recheck time. Continue unaffected work.',
-    'NO_OUTPUT': 'Check the current attempt and its output. Do not duplicate a queued or running job.',
-    'REPAIR_REQUIRED': 'Inspect the current failure and diagnose it within the authorized scope.',
-    'REPAIR_OVERDUE': 'Check the current attempt, the responder and any replacement receipt before retrying.',
-}
-
-
-def issue(lane, now):
-    if lane.get('execution') == 'unknown':
-        return 'SIGNAL_UNKNOWN'
-    fault = lane.get('fault')
-    if fault:
-        if fault['state'] == 'blocked':
-            return 'BLOCKED'
-        return 'REPAIR_OVERDUE' if now - fault['since'] >= REPAIR_SECONDS else 'REPAIR_REQUIRED'
-    if 'unknown_since' in lane:
-        return 'SIGNAL_UNKNOWN'
-    if now - lane['since'] >= NO_OUTPUT_SECONDS:
-        return 'NO_OUTPUT'
-    return None
+def _upstream_healthy(lane, raw_lanes, at):
+    deps = lane.get('waiting_on') or ()
+    if not deps:
+        return False
+    for dep in deps:
+        up = raw_lanes.get(dep)
+        if not up or up.get('met'):
+            continue
+        if up.get('execution') == 'unknown' or up.get('fault') or up.get('unknown_since') is not None:
+            continue
+        if max(0., at - up['since']) < NO_OUTPUT_SECONDS:
+            return True
+    return False
 
 
 def health(state, *, paused=False, at=None):
     at = time.time() if at is None else at
-    inactive = 'PAUSED' if paused else state.get('last_status')
-    inactive = inactive if inactive in ('PAUSED', 'DONE', 'REVIEW') else None
-    alerts, lanes = [], {}
-    for key, lane in state.get('lanes', {}).items():
-        reason = None if inactive or lane['met'] else issue(lane, at)
-        fault = {} if reason == 'SIGNAL_UNKNOWN' else lane.get('fault', {})
-        item = {k: lane.get(k) for k in ('title', 'value', 'sampled_at', 'execution', 'stage', 'receipt_at')}
-        item.update(kr=key, metrics=lane.get('metrics', {}), attempt=fault.get('attempt') or lane.get('attempt'),
-                    state=reason or ('MET' if lane['met'] else 'PENDING'), detail=fault.get('detail') or lane['detail'],
-                    evidence=fault.get('evidence') or lane.get('evidence') or f'.rsearch/evidence/{key}.watch.txt',
-                    quiet_minutes=round(max(0, at - lane['since']) / 60, 1))
+    phase = state.get('last_status')
+    inactive = 'PAUSED' if paused else (phase if phase in ('DONE', 'REVIEW') else None)
+    raw_lanes = state.get('lanes', {})
+    lanes, guards, alerts = {}, {}, []
+    for key, lane in raw_lanes.items():
+        age = max(0., at - lane['since'])
+        fault = lane.get('fault') or {}
+        reason = None
+        waiting_upstream = False
+        if not inactive and not lane['met']:
+            if lane.get('execution') == 'unknown':
+                reason = 'SIGNAL_UNKNOWN'
+            elif fault.get('state') == 'blocked':
+                reason = 'BLOCKED'
+            elif fault:
+                reason = 'REPAIR_OVERDUE' if at - fault['since'] >= REPAIR_SECONDS else 'REPAIR_REQUIRED'
+            elif lane.get('unknown_since') is not None:
+                reason = 'SIGNAL_UNKNOWN'
+            elif age >= NO_OUTPUT_SECONDS:
+                if _upstream_healthy(lane, raw_lanes, at):
+                    waiting_upstream = True
+                else:
+                    reason = 'NO_OUTPUT'
+        source = {} if reason == 'SIGNAL_UNKNOWN' else fault
+        item = dict(kr=key, title=lane['title'], value=lane['value'], sampled_at=lane['sampled_at'],
+                    execution=lane.get('execution'), stage=lane.get('stage'), metrics=lane.get('metrics', {}),
+                    attempt=source.get('attempt') or lane.get('attempt'), receipt_at=lane.get('last_receipt_at'),
+                    quiet_minutes=round(age / 60, 1), detail=source.get('detail') or lane['detail'],
+                    evidence=source.get('evidence') or lane.get('source') or f'.rsearch/evidence/{key}.watch.txt',
+                    state=reason or ('MET' if lane['met'] else ('WAITING_UPSTREAM' if waiting_upstream else 'PENDING')))
+        if lane.get('waiting_on'):
+            item['waiting_on'] = list(lane['waiting_on'])
         lanes[key] = item
         if reason:
+            owner = 'advisor' if lane['wait'] or reason == 'BLOCKED' else 'worker'
+            action = {'BLOCKED': 'Pause only the blocked operation, record the dependency and recheck time, and continue other lanes.',
+                      'SIGNAL_UNKNOWN': 'Check the raw receipt first; missing evidence is not zero output and does not authorize resubmission.',
+                      'NO_OUTPUT': 'Check the active attempt and its output; do not duplicate a queued or running job.'}.get(reason,
+                      'Check the latest attempt receipt; repair within authorized scope if needed. 15 minutes is a recheck deadline, not a retry command.')
             since = lane['unknown_since'] if reason == 'SIGNAL_UNKNOWN' else fault.get('since', lane['since'])
             family = 'REPAIR' if reason.startswith('REPAIR_') else reason
-            signature = json.dumps([state.get('cycle'), key, lane['contract'], family, since, item['attempt']])
-            token = key + '-' + hashlib.sha256(signature.encode()).hexdigest()[:16]
-            alerts.append(dict(item, id=token, reason=reason, since=since, next_action=ACTIONS[reason],
+            signature = json.dumps([state.get('cycle'), key, lane['contract'], family, since, item['attempt']], ensure_ascii=False)
+            token = f"{key}-" + sha256_text(signature)[:16]
+            alerts.append(dict(id=token, kr=key, reason=reason, since=since, attempt=item['attempt'],
                                opened_at=since + NO_OUTPUT_SECONDS if reason == 'NO_OUTPUT' else since,
-                               deadline_at=since + REPAIR_SECONDS if family == 'REPAIR' else None,
-                               owner='advisor' if lane['wait'] or reason == 'BLOCKED' else 'worker'))
-    reasons = {a['reason'] for a in alerts}
-    priority = ('REPAIR_OVERDUE', 'REPAIR_REQUIRED', 'BLOCKED', 'SIGNAL_UNKNOWN', 'NO_OUTPUT')
-    overall = next((r for r in priority if r in reasons), 'OK' if lanes else 'UNKNOWN')
-    return dict(state=inactive or overall, lanes=lanes, alerts=alerts)
+                               deadline_at=since + REPAIR_SECONDS if reason.startswith('REPAIR_') else None,
+                               title=lane['title'], value=lane['value'], detail=item['detail'] or 'no error text; inspect receipt',
+                               evidence=item['evidence'], owner=owner, next_action=action))
+
+    for key, rec in state.get('guards', {}).items():
+        breached = not inactive and rec.get('sampled_at') is not None and not rec.get('met', True)
+        severity = rec.get('severity', 'alarm')
+        g_item = dict(guard=key, title=rec.get('title', ''), value=rec.get('value'), target=rec.get('target'),
+                      sampled_at=rec.get('sampled_at'), severity=severity, detail=rec.get('detail', ''),
+                      evidence=f'.rsearch/evidence/{key}.txt',
+                      state=('GUARD_BREACH' if breached else ('OK' if rec.get('sampled_at') is not None else 'PENDING')))
+        guards[key] = g_item
+        if breached and severity == 'alarm':
+            since = rec.get('breach_since') or at
+            signature = json.dumps([state.get('cycle'), key, rec['contract'], 'GUARD_BREACH', since], ensure_ascii=False)
+            token = f"{key}-" + sha256_text(signature)[:16]
+            alerts.append(dict(id=token, kr=key, reason='GUARD_BREACH', since=since, attempt=None,
+                               opened_at=since, deadline_at=since + REPAIR_SECONDS,
+                               title=rec.get('title', key), value=rec.get('value'),
+                               detail=rec.get('detail') or f"target {rec.get('target') or 'exit 0'} not met",
+                               evidence=g_item['evidence'], owner='worker',
+                               next_action='Operational SLA guard breached: investigate resource, freshness, or threshold health and restore it.'))
+
+    severity_order = ('REPAIR_OVERDUE', 'REPAIR_REQUIRED', 'GUARD_BREACH', 'BLOCKED', 'SIGNAL_UNKNOWN', 'NO_OUTPUT')
+    overall = next((r for r in severity_order if any(a['reason'] == r for a in alerts)),
+                   'OK' if (lanes or guards) else 'UNKNOWN')
+    result = {'state': inactive or overall, 'lanes': lanes, 'alerts': alerts}
+    if guards:
+        result['guards'] = guards
+    return result
+
+
+def incident_id(a):
+    return [a['reason'], a['since'], a['attempt']]
 
 
 def alert_text(alerts):
     lines = []
     for a in alerts:
-        value = 'unknown' if a['value'] is None else a['value']
-        text = (f"{a['reason']} {a['kr']} ({a['id']}, output={value}): {a['detail'] or a['title']} "
-                f"[{a['evidence']}]. {a['next_action']}")
-        if h := a.get('handoff'):
-            if h['state'] == 'UNKNOWN':
-                text += ' Cannot read the handoff record; verify ownership before acting.'
-            else:
-                due = time.strftime('%H:%M %z', time.localtime(h['due_at']))
-                owner = h.get('by', 'no responder yet')
-                text += f" {h['state']}: {owner}; recheck {due}."
+        text = (f"{a['reason']} {a['kr']} {a['title']}: {a['value']!s}; {a['detail']} "
+                f"[{a['evidence']}] → {a['owner']}: {a['next_action']} (incident {a.get('id', 'refresh --status')})")
+        handoff = a.get('handoff')
+        if handoff:
+            deadline = time.strftime('%H:%M:%S %z', time.localtime(handoff['due_at']))
+            text += f"; handoff={handoff['state']}, by={handoff.get('by', 'unassigned')}, recheck={deadline}"
+            if handoff.get('note'):
+                text += ': ' + handoff['note']
         lines.append(text)
     return '\n'.join(lines)
 
 
 def record_alerts(root, state, report, event):
+    """Persist an incident across restarts. Growing logs and repeated polls do not re-page.
+    Keep the current diagnostic fresh without advancing its incident identity.
+    """
+    active = {a['kr']: incident_id(a) for a in report['alerts']}
     prior = state.get('alerted', {})
-    active = {a['kr']: [a['id'], a['reason']] for a in report['alerts']}
-    path = Path(control_dir(root)) / 'runtime' / ALERT_FILE
-    text = json.dumps(report['alerts'], ensure_ascii=False) if active else ''
-    if read_text(path) != text:
-        write_text(path, text)
+    path = os.path.join(control_dir(root), 'runtime', ALERT_FILE)
+    if active or prior or os.path.isfile(path):
+        text = json.dumps(report['alerts'], ensure_ascii=False) if active else ''
+        if read_text(path) != text:
+            write_text(path, text)
     for a in report['alerts']:
         if prior.get(a['kr']) != active[a['kr']]:
             event(root, a['reason'], alert_text([a]))
     for key in prior.keys() - active.keys():
-        event(root, 'watch-cleared', key)
+        event(root, 'watch-cleared', key + ' ' + report['state'])
     state['alerted'] = active
+
+
+def deliver_alert(root, data, alerts, work=(None, '')):
+    """PostToolUse: coalesce incident and work hints per session; delivery is never a claim."""
+    rt = os.path.join(control_dir(root), 'runtime')
+    try:
+        batch, notice = work
+        if not alerts and not notice:
+            return 0
+        ident = json.dumps([[(a['kr'], incident_id(a)) for a in alerts], batch], sort_keys=True)
+        sid = str(data.get('session_id') or os.environ.get('RSEARCH_ROLE', 'session'))
+        name = 'alert-seen-' + sha256_text(sid)[:24]
+        with open(os.path.join(rt, name), 'a+', encoding='utf-8') as marker:
+            fcntl.flock(marker, fcntl.LOCK_EX)
+            marker.seek(0)
+            if marker.read() == ident:
+                return 0
+            marker.seek(0)
+            marker.truncate()
+            marker.write(ident)
+        context = '\n'.join(s for s in (notice, alert_text(alerts) if alerts else '') if s)
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PostToolUse',
+                         'additionalContext': 'rsearch watch (advisory only):\n' + context}}, ensure_ascii=False))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass  # The durable alert is also available to --status and the observer; never break a tool call.
+    return 0
 
 
 def poll_seconds():
@@ -254,28 +423,37 @@ def poll_seconds():
 
 @contextmanager
 def watcher_lease(runtime, *, create, name='watchdog.lock'):
-    """The start lock prevents a read-only liveness check from winning the launch race."""
-    path = Path(runtime) / name
-    turn = path.with_name(name + '.start')
-    if not create and (not path.is_file() or not turn.is_file()):
+    """One local supervisor per project; the OS releases its lease even on SIGKILL.
+    When starting a detached supervisor, pass this locked descriptor to the child.
+    """
+    path = os.path.join(runtime, name)
+    if not create and not os.path.isfile(path):
         yield None
         return
     if create:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        os.makedirs(runtime, exist_ok=True)
     mode = 'a+' if create else 'r'
     access = fcntl.LOCK_EX if create else fcntl.LOCK_SH
-    with turn.open(mode) as guard, path.open(mode) as handle:
-        fcntl.flock(guard, access)
-        try:
-            fcntl.flock(handle, access | fcntl.LOCK_NB)
-        except BlockingIOError:
-            yield None
-        else:
-            yield handle  # closing the parent's fd must not unlock a lease inherited by the sampler
+    # Serialize a start against read-only liveness probes. Without this short turn lock a
+    # status reader could momentarily hold the lease and be mistaken for a running daemon.
+    turn_path = path + '.start'
+    if not create and not os.path.isfile(turn_path):
+        yield None
+        return
+    with open(turn_path, mode) as turn:
+        fcntl.flock(turn, access)
+        with open(path, mode) as handle:
+            try:
+                fcntl.flock(handle, access | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield None
+            else:
+                yield handle
+            # Close, not LOCK_UN: a new child may share this locked open file description.
 
 
 def watcher_live(runtime, name='watchdog.lock'):
-    if not (Path(runtime) / (name + '.start')).is_file() or not (Path(runtime) / name).is_file():
+    if not os.path.isfile(os.path.join(runtime, name)):
         return False
     with watcher_lease(runtime, create=False, name=name) as lease:
         return lease is None

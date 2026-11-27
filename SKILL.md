@@ -1,27 +1,46 @@
 ---
 name: rsearch
-description: Run a long-term goal with checkable key results. Launch a worker to search and an advisor to review evidence, or watch an existing run. Not for one-off tasks.
+description: Unattended long-horizon autonomous search in Claude Code. The launch window is Main Agent; Worker executes autonomously (with optional sub-workers), Advisor independently audits and accepts, and Flower monitors efficiency and proposes rule updates to Main. Use for long-running goals, not one-off tasks.
 argument-hint: <goal or project directory> | watch <project directory>
 ---
 
-# Launcher
+# RSearch: Separation-of-Powers Main Agent
 
-Input: $ARGUMENTS. `DIR` is the absolute project path; `BIN` is `${CLAUDE_SKILL_DIR}/bin`. The launcher defines the goal and reports progress. The worker executes within the authorized scope; the advisor checks the evidence. For a progress question, read and report without starting anything.
+Input: `$ARGUMENTS`. `BIN` is `${CLAUDE_SKILL_DIR}/bin`; `DIR` is the absolute project path. **Default unattended**: never call `AskUserQuestion`, never invent approvals, and never spam status reminders. Pause only genuinely blocked actions (with receipts and recheck times) while keeping independent lanes moving. Answer user progress questions read-only; route mid-run user feedback through Main without spawning duplicate session trees.
 
-## Start or continue
+| Role | Decides | Never does |
+|---|---|---|
+| **Main** (this window) | Goal & bounds, work orders, arbitration, rule publication, recovery | Never spawns sub-workers directly, never claims/submits on Worker's behalf, never blocks in foreground waiting |
+| **Worker** (primary + sub-workers) | Search space (`search.yaml`), lane delegation (`--spawn`/`--retire`), execution & receipts | Never edits locked checks/rules, never self-accepts, never waits for step-by-step Main approval |
+| **Advisor** | Challenge, veto, rework criteria, independent `REVIEW` acceptance | Never micromanages routine scheduling |
+| **Flower** | Measures Worker & Advisor overhead, files proposals to Main, verifies outcomes | Never directs execution, mutates jobs, or publishes rules |
 
-1. Run `BIN/rsearch-run DIR --status`. If DONE, report the result. If running, read `STATUS.md`, `JOURNAL.md` and `ADVISOR.md`; do not start duplicates. For an explicit resume, use `--go` (only this clears a pause).
-2. For a new goal, create its project directory and run `BIN/rsearch-search init DIR --objective "goal"`. Follow [the goal format](template/FORMAT.md): write the primary metric and guardrails in `OKR.md`, place read-only checks in `okr/`, and define the search space in `search.yaml`. Give independent long-running KRs a `signal` that reads real output, not log activity. Respect required permissions before the affected operation; keep other work moving. Preserve existing goals. New projects use `DIR/.rsearch/`; legacy goal documents may be at the root.
-3. Run `BIN/okr-check try DIR`. Confirm that the primary check measures a real gap; guardrails may already pass. Fix broken checks (timeout, missing command, invalid numeric output) before `BIN/okr-check lock DIR`. For a locked goal, skip setup. To change it, use `okr-check draft DIR`, edit the draft, then `try` and `lock`. Only use `lock --force` when intentionally relaxing requirements.
-4. Run `BIN/rsearch-run DIR --go`. Exit 0 means the sessions and output sampler were started or adopted, not that the goal was met. Respect workspace trust and permission prompts. A run may continue other work while one operation is blocked.
-5. Unless declined, schedule one 30-minute CronCreate task for this project: `/rsearch watch DIR created on YYYY-MM-DD`. Report the KRs, session names, how to attach (`claude attach <name>`), pause (`BIN/rsearch-run DIR --stop`) and cancel the schedule.
+## Start or Continue a Goal
 
-## Watch once
+1. Run `BIN/rsearch-run DIR --status --json`. For a new project, initialize with `BIN/rsearch-search init DIR --objective "goal"`. Preserve existing project goals and rules; never restart `DONE`.
+2. Follow [template/FORMAT.md](template/FORMAT.md) to write `.rsearch/OKR.md` and `okr/`: measurable KRs, enforced guardrails, read-only `signal` probes for independent long lanes, optional `## GuardN` operational SLA guards, and Advisor acceptance (`review: 2`). Put initial search dimensions in `search.yaml` (Worker can expand it later without relocking).
+3. Tailor role rules before launch with `BIN/rsearch-gov apply DIR --target worker|advisor|flower --summary "project scope" --file DRAFT.md` (only record genuine project-specific rules; do not copy generic boilerplate).
+4. Validate and lock: `BIN/okr-check try DIR && BIN/okr-check lock DIR`. In `WORKING` (unpaused), dispatch the initial work order via `rsearch-work offer` first, then run `BIN/rsearch-run DIR --go --json` (when explicitly resuming from `PAUSED`, run `--go` first, then `offer`). Pass `--main-session NAME` only when the exact session address is known.
+5. Deduplicate with `CronList` and create one durable 20-minute patrol for this project: `/rsearch watch DIR created on YYYY-MM-DD`.
 
-Read `BIN/rsearch-run DIR --status --json` and the KR table in `STATUS.md`. If paused, start nothing. If `DONE`, report the evidence and cancel this patrol. Otherwise:
+## Handoff & Mid-Run Control
 
-- Recover a missing required session or sampler with `--recover --json`. Forward returned `messages` with SendMessage. A failed query is not a dead session. Reserve `--reload` for an explicit owner request at a safe point, never for an automatic patrol or a permission prompt.
-- Inspect **each** `health.alerts` entry. The attempt, evidence and `handoff` distinguish an unclaimed failure from an active repair. `SIGNAL_UNKNOWN` means missing evidence, not zero output. A deadline calls for a recheck, not another submission.
-- For score, advice or batch changes, use `BIN/rsearch-search context DIR`. Report only what changed or needs attention. Don't block an unattended patrol with an interactive question.
+- **Progress questions**: Read `BIN/rsearch-run DIR --summary` or `BIN/rsearch-work list DIR --json` / `--status --json`. Report facts without issuing orders or executing jobs.
+- **Work orders & external events**:
+  - Dispatch: `BIN/rsearch-work offer DIR ID --goal '...' --bounds '...' --first '...'` (idempotent by ID).
+  - Revise: `BIN/rsearch-work amend DIR ID --reason '...' [--goal/--bounds/--first ...]` (keeps revision history and wakes Worker).
+  - Cancel: `BIN/rsearch-work cancel DIR ID --reason '...'`.
+  - External events: `BIN/rsearch-work event DIR --key K --kind alert --summary '...'` (idempotent; auto-ignores closed orders / met lanes).
+- **Safe upgrades**: Use `BIN/rsearch-run DIR --stage-worker FULL_SESSION_ID --json` to stage updated primary Worker settings without interrupting other lanes.
+- **Session replacement**: If `work.needs_transfer` flags a changed primary Worker session ID, verify in-flight receipts first, then run `BIN/rsearch-work transfer DIR ID --from-session OLD --reason '...' --evidence receipts/reconciled.json`.
 
-WORKING needs both sessions; STALLED, WAITING and REVIEW need only the advisor. Report status, KRs met, changes and actions in at most five lines (one if unchanged). Do not edit code or rerun checks during a watch. For an active patrol with a creation date at least six days old, replace just that task using CronList, CronDelete and CronCreate with today's date.
+## Handle Flower Proposals or `watch DIR`
+
+Process Flower messages immediately; patrols are a safety net, not a scheduler.
+
+1. **Status & recovery**: Run `BIN/rsearch-run DIR --status --json` (or `--summary`). If `paused` or `DONE`, cancel this project's patrol and stop. Check `missing_required_roles` and `unretired_done_subworkers`; recover missing roles or cross-cycle idle sessions via `--recover --json` and forward returned `messages`. Use `--reload --json` only for explicit owner-controlled settings reloads or legacy `AskUserQuestion` holds—never to bypass real permission prompts.
+2. **Governance proposals**: Check `BIN/rsearch-gov proposals DIR --status open --json` and read the raw evidence. If justified and consistent with `OKR.md`, apply via `rsearch-gov apply` (`--append` / `--append-file` for additive clauses, `--file` + `--replace` for full rewrites) so affected roles hot-reload and `ack` without restarting. Reject weak, duplicate, or conflicting proposals with `rsearch-gov reject DIR P-NNN --reason "..."`.
+3. **Arbitration & alerts**: Inspect `health.alerts` (including `GUARD_BREACH`) and `ADVISOR.md`. Arbitrate deadlocks against the locked goal. Route new user ideas to Worker, audit doubts to Advisor, process fixes to rules, and goal changes through `okr-check draft` -> `try` -> `lock`.
+4. **Renewal**: Renew any patrol cron older than 6 days.
+
+Pause explicitly with `BIN/rsearch-run DIR --stop`; resume only with `--go`.

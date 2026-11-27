@@ -1,17 +1,16 @@
-# rsearch: how to write a goal
+# RSearch Goal & Governance Format
 
-A goal is three things under `.rsearch/` in the project. `okr-check lock` freezes them together into one version:
+A project stores its constitution, working rules, and search spec under `.rsearch/`:
 
-| File | Content |
-|---|---|
-| `OKR.md` | Objective, KRs (each with a check command), rules |
-| `okr/` | Check scripts and acceptance data |
-| `search.yaml` | Search spec: what to optimize, constraints, search space |
+| Path | Role | Who edits |
+|---|---|---|
+| `OKR.md`, `okr/` | **Constitution**: objective, KRs, operational guards, rules, and check scripts. Frozen by `okr-check lock` with SHA-256 `manifest.json` and read-only bits | Main Agent / Advisor (via `draft -> try -> lock`) |
+| `rules/{worker,advisor,flower}.md` | **Working rules**: operational norms, versioned and hot-reloaded without restarting sessions | Main Agent (via `rsearch-gov apply`, proposed by Flower) |
+| `search.yaml` | **Search space**: optimization direction, dimensions, and options. Snapshotted per batch | Worker may expand freely |
 
-After locking, checks run only from the frozen version. The project's `OKR.md` and `search.yaml` are replaced by copies of the locked version; `okr/` is not, so editing it has no effect.
-To change the next version: `okr-check draft DIR` gives you the draft directory; edit there (`OKR.md`, `okr/`, `search.json`), pre-check with `okr-check try DIR`, then apply with `okr-check lock DIR`.
+After locking, checks run exclusively from the frozen gate (`$OKR_DIR`). To revise a locked goal: `okr-check draft DIR` prints the editable draft directory; edit `OKR.md` and `okr/`, verify with `okr-check try DIR`, and lock with `okr-check lock DIR`.
 
-Old projects that only have `OKR.md` at the root: goal documents stay at the root, state lives in `~/.rsearch`, everything else is the same.
+Legacy projects with `OKR.md` at the project root keep goal documents at the root and state in `~/.rsearch`.
 
 ## OKR.md
 
@@ -23,101 +22,87 @@ One sentence: for whom, what, and to what level.
 
 ## KR1 validation score
 - check: `python3.12 "$OKR_DIR/score.py"`
+- signal: `python3.12 "$OKR_DIR/progress.py"`
 - target: >= 80
 
-## KR2 no old test lost
+## KR2 no regression on held-out suite
 - check: `bash "$OKR_DIR/guard.sh"`
 
+## Guard1 free disk GB
+- check: `python3.12 "$OKR_DIR/disk_free.py"`
+- target: >= 20
+- interval: 300
+- severity: alarm
+
 ## Rules
+- stall: 3
+- patience: 6h
 - review: 2
 ```
 
-KR fields:
+### KR Fields
 
 | Field | Meaning |
 |---|---|
-| `- check: command` | Required. Runs with bash in the project directory (in the candidate's copy when scoring it). Put scripts in the okr directory and write `"$OKR_DIR/script"` |
-| `- target: >= 80` | Optional. Requires exit code 0 and a single number on the last stdout line. Operators: `>= <= == > <`. Without it, exit code 0 means met |
-| `- signal: command` | Optional read-only progress probe, separate from acceptance and candidate scoring. See [Output signals](#output-signals). |
-| `- wait: note` | The model cannot move this KR (it waits for an external result). It does not block a stop while unmet |
-| `- timeout: 120` | Seconds, default 120. The sum of all KR timeouts must not exceed 1500 |
-| `- closed: reason` | Closed: evidence shows it cannot be done. Only the owner or the advisor can add it |
+| `- check: command` | Required. Runs with `bash -c` from the project root (or candidate copy during `score`). Store scripts in `okr/` and reference `"$OKR_DIR/script"`. |
+| `- target: >= 80` | Optional. Requires exit 0 and a single finite number on the last stdout line (`>= <= == > <`). Without it, exit 0 means met. |
+| `- signal: command` | Optional read-only progress probe (5s timeout), separate from acceptance and scoring. See [Output signals](#output-signals). |
+| `- wait: note` | External dependency the worker cannot move; does not block worker stops while unmet. |
+| `- timeout: 120` | Seconds (default 120). Total timeout of all active KRs + guards must not exceed 1500s. |
+| `- closed: reason` | Retired with evidence that it is infeasible. Only Main Agent or Advisor may add it. |
 
-Rules:
+### Optional Operational Guards (`## GuardN` / `## GN`)
+
+Continuous SLA checks sampled during the run without blocking `DONE`:
+- `- check:` (required), `- target:` (optional), `- timeout:` (default 30s), `- interval:` (default 300s), `- severity: alarm|warn` (default `alarm`), `- closed: reason`.
+- `severity: alarm` emits `GUARD_BREACH` alerts while failing and clears automatically on recovery.
+- Deleting a guard, relaxing its target, or downgrading `alarm -> warn` is refused by `okr-check lock` unless `--force` is passed by Main Agent.
+
+### Rules
 
 | Field | Meaning | Default |
 |---|---|---|
-| `- budget: 48h` | Optional reference runtime (m, h, d). Shown in `STATUS.md` alongside elapsed time; **never halts the run**. Time when neither session runs does not count | none (optional) |
-| `- review: 2` | After all KRs are met the advisor accepts; reference number of extra rounds (advisory soft note if exceeded; never halts) | 0 (no review) |
-| `- stall: 3` | How many consecutive no-progress stop attempts count as stalled (1 to 8) | 3 |
-| `- patience: 6h` | How long without progress counts as stalled | 6h |
+| `- budget: 48h` | Optional reference runtime (`m`, `h`, `d`). Informational only in `STATUS.md`; **never halts the run**. | none |
+| `- review: 2` | Independent Advisor acceptance in `REVIEW` (reference extra rounds; soft note only, never halts). | 0 (template defaults to 2) |
+| `- stall: 3` | Consecutive no-progress stop attempts before `STALLED` (1 to 8). | 3 |
+| `- patience: 6h` | Quiet duration without progress before `STALLED`. | 6h |
 
-Six rules for writing KRs:
+## Output Signals
 
-1. The check command recomputes; it does not read numbers the worker wrote.
-2. Put check logic and acceptance data in the okr directory, which is frozen. In the project the worker could change them, or special-case them.
-3. Checks are rerun at any time, while the worker is working: they must be read-only and repeatable. Faster is better: every candidate score runs all KRs.
-4. A constraint is only checked if it is a guardrail KR. Before locking, confirm with `okr-check try`: every check gives a real value, and goal KRs are not met yet.
-5. Include observable staged/numeric progress KRs (e.g., runnable baseline score or best achieved metric) rather than only a single distant binary pass/fail check, so real progress is visible early and stall detection works cleanly.
-6. Do not invent approvals. If an operation really requires permission, verify it **before** that operation. Record the dependency and continue independent work.
-
-## Output signals
-
-Add `- signal: python3.12 "$OKR_DIR/progress.py"` to each independent, long-running KR. Guardrails don't need signals. The sampler runs the frozen command from the project root with a five-second limit. It does not score candidates or change acceptance. If no KR declares a signal, the sampler reuses the KR checks at a lower frequency; a final pass/fail check cannot reveal intermediate steps.
-
-Print a nonnegative count on the last line, or a JSON receipt:
+Attach `- signal:` to each independent long-running KR. Print a nonnegative number on the last stdout line, or a JSON receipt:
 
 ```json
-{"count": 12, "state": "running", "attempt": "job-2", "since": 1700000000, "evidence": "receipts/job-2.json"}
+{"count": 12, "state": "running", "attempt": "arm-2", "since": 1700000000, "evidence": "receipts/arm-2.json", "metrics": {"inferred": 12, "judged": 4}, "waiting_on": ["KR1"]}
 ```
 
-Use the job's own receipts. `since` is the transition time in Unix seconds, not the poll time. `queued`, `running`, `succeeded`, `failed` and `blocked` require an attempt ID and evidence. `observed` needs only a measurement. For missing evidence use `{"state":"unknown","count":null,"detail":"result file unavailable"}`. Use `metrics` for separate counters and `scope` when their units or baseline change (e.g. pilot vs. full run).
+- `since`: Unix timestamp of the state transition (not poll time).
+- `queued`, `running`, `succeeded`, `failed`, `blocked` require `attempt` and `evidence`.
+- Missing evidence: `{"state": "unknown", "count": null, "detail": "receipt unavailable"}`.
+- Per-`(scope, attempt)` and per-metric high-water marks allow multi-arm runs and multi-stage pipelines to advance the quiet clock without treating a queued `count: 0` restart as real output.
+- `waiting_on`: optional upstream KR ID(s); if an upstream lane is healthy and open, this lane reports `WAITING_UPSTREAM` instead of false `NO_OUTPUT`.
+- Claim an alert via `okr-check ack DIR ID --note "action or blocker" --recheck-min 15` (1–240 min; Advisor may pass `--handback` to return ownership to Worker after review).
 
-A resumable attempt need not get a new ID to clear a failure: a verified increase in the same scope, a newer running transition, or a completion receipt suffices. A replacement needs a newer execution receipt. A queued replacement clears the repair alert but adds no output. Counts alone cannot release a permission hold.
+## Status & Roles
 
-`health.alerts` reports failed attempts immediately and flags a lane with no new output after 60 minutes. After 15 minutes, recheck the receipt and responder; do not retry automatically. A role claims a current alert with `okr-check ack DIR ID --note "action or blocker" --recheck-min 15`. This records ownership, not recovery. `PAUSED`, `REVIEW` and `DONE` dispatch no work.
-
-## search.yaml
-
-```yaml
-objective:
-  description: Raise the validation score
-  maximize: validation_score        # name of the main metric; use minimize to minimize
-  constraints:                      # declaration only. Enforced constraints belong in guardrail KRs
-    - evaluation data is fixed
-search_space:                       # dimension: [option, option]
-  data_pipeline: [baseline, dedup, reweight]
-  training: [adamw, sgd]
-evaluation:
-  primary_kr: KR1                   # which KR's check gives the main metric; default KR1
-maintenance:
-  every_batches: 5                  # schedule code maintenance every N batches; default 5, 0 = never
-```
-
-- Each candidate records its position in the space in `parameters`, for example `{"data_pipeline": "dedup", "training": "sgd"}`. The `coverage` of `rsearch-search context` shows how many times each option was tried.
-- Comparing candidates: those that meet all other KRs (guardrails) come first, then the direction of the main metric. Compare only within one locked version and one search spec.
-- To widen the search space: add dimensions or options in the draft, then lock.
-
-## Status
-
-| Status | Meaning | Who takes over |
+| Status | Meaning | Required Sessions |
 |---|---|---|
-| WORKING | A KR the worker can move is unmet. A stop attempt is blocked | worker |
-| STALLED | `stall` consecutive no-progress stop attempts, no progress for `patience`, or `OKR.md` is unusable | advisor unblocks (or repairs draft and re-locks) |
-| WAITING | Only KRs waiting for external results remain | advisor rechecks when due |
-| REVIEW | All KRs met, waiting for acceptance | advisor: `accept`, or lock a new KR that is currently unmet |
-| DONE | All met; accepted if review was required | — |
+| `WORKING` | Unmet worker-movable KRs remain | Worker (+ active sub-workers), Advisor, Flower |
+| `STALLED` | `stall` consecutive stops or `patience` exceeded | Advisor, Flower |
+| `WAITING` | Only external `wait` KRs remain | Advisor, Flower |
+| `REVIEW` | All KRs met; awaiting Advisor acceptance | Advisor, Flower |
+| `DONE` | All met (and accepted if `review > 0`) | None |
 
-"Real KR progress" means: a KR is met for the first time, or a numeric KR gets closer to its target than its previous best. Publishing new advice unblocks `STALLED`, but advice chatter during `WORKING` never resets `patience`/`stall` clocks; locking a new version resets `progress` (not `real_progress` unless `--new-cycle`).
+## Permissions Matrix
 
-## Who may do what
-
-| | lock | lock --force | accept | publish advice | --go, --stop, --reload |
+| Action | Main Agent | Worker (Primary) | Sub-Worker | Advisor | Flower |
 |---|---|---|---|---|---|
-| owner (launcher) | ✓ | ✓ | ✓ | ✓ | ✓ |
-| advisor | ✓ | ✗ | ✓, in REVIEW | ✓ | ✗, may `--recover` |
-| worker | ✗ | ✗ | ✗ | ✗ | ✗ |
-
-`lock` refuses changes that make the goal easier unless `--force` is given: deleting a KR, relaxing a target, turning a KR into wait, increasing `patience` or `stall`, lowering `review`, or a new version that instantly meets a KR that was unmet.
-
-This is a guard against mistakes, not a sandbox: sessions run as your account, and a worker that deliberately uses the shell can still write any file. Check commands are arbitrary shell: whoever can lock can execute commands on this machine.
+| `okr-check lock` | ✓ (incl. `--force`) | ✗ | ✗ | ✓ (no `--force`) | ✗ |
+| `okr-check accept` | ✓ | ✗ | ✗ | ✓ (in `REVIEW`) | ✗ |
+| `rsearch-gov apply / reject` | ✓ | ✗ | ✗ | ✗ | ✗ |
+| `rsearch-gov propose / verify` | ✓ | ✗ | ✗ | ✗ | ✓ |
+| `rsearch-work offer / amend / cancel / transfer` | ✓ | ✗ | ✗ | ✗ | ✗ |
+| `rsearch-work claim / report / ack-event` | ✗ | ✓ | ✗ | ✗ | ✗ |
+| `rsearch-run --spawn / --retire` | ✗ | ✓ | ✗ | ✗ | ✗ |
+| `rsearch-run --go / --stop / --reload / --stage-worker` | ✓ | ✗ | ✗ | ✗ | ✗ |
+| `rsearch-run --recover` | ✓ | ✗ | ✗ | ✓ | ✗ |
+| `rsearch-search advice` | ✓ | ✗ | ✗ | ✓ | ✗ |

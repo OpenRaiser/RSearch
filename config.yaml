@@ -1,20 +1,25 @@
-# rsearch runtime configuration. A project may override keys in .rsearch/config.yaml.
-# No key is stored here: both sessions reuse Claude Code's existing login.
-worker:                     # search: cheap model with ultracode dynamic workflows
+# rsearch separation-of-powers runtime configuration.
+# A project may override individual keys in PROJECT/.rsearch/config.yaml.
+# No credential is stored here: all sessions reuse Claude Code's existing login.
+worker:                     # executive: primary worker and specialized sub-workers (with dynamic workflows)
   model: "sonnet"
   effort: max
-advisor:                    # supervise, advise, accept: strong model, in parallel with the worker
+advisor:                    # judicial: strong model for independent review, veto, and acceptance
   model: "opus"
   effort: high
-  fallback:                 # a session has one effort: fallback uses the same effort as the advisor
+  fallback:                 # a session has one effort: fallback must match advisor.effort
     model: "sonnet"
     effort: high
-  interval_minutes: 30      # how often the advisor runs a patrol round
+  interval_minutes: 30      # advisor patrol interval (minutes)
+flower:                     # legislative/efficiency monitor: tracks worker & advisor overhead and proposes rule edits
+  model: null               # null inherits the project's worker.model; explicit value overrides
+  effort: max
+  interval_minutes: 15      # flower patrol interval (minutes)
 workflow:
-  max_agents_at_once: 128   # concurrency cap of one workflow; the actual width is set by the workflow the worker writes
+  max_agents_at_once: 128   # concurrency cap for dynamic workflows inside a single worker
   size: unrestricted
 permission_mode: dontAsk    # or auto
-gateway:                    # empty = use what the login shell has
+gateway:                    # empty = inherit from login shell
   base_url: ""
   custom_headers: ""
-trash_dir: "~/.rsearch-trash"
+trash_dir: null             # null = DIR.rsearch-trash (project sibling); overrides must be an absolute path outside DIR

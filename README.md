@@ -1,20 +1,20 @@
 # RSearch
 
-Run a series of experiments in Claude Code against a fixed target. · [中文](README_ZH.md)
+Run continuous experiments against a fixed, verifiable goal. · [中文](README_ZH.md)
 
 ![Blue search paths across a layered landscape](docs/figures/cover.jpg)
 
-Give rsearch a result to aim for and a constraint to preserve:
+Give RSearch a target and the constraints that must hold:
 
 ```text
 /rsearch Raise the validation score in /data/proj to at least 80 without changing the evaluation data.
 ```
 
-Instead of prompting Claude after each experiment, you get two autonomous background sessions: a **worker** that tries alternatives and an **advisor** that reviews the evidence and recommends what to try next. Open `.rsearch/STATUS.md` at any point to see which targets the project meets and the evidence for each.
+RSearch stays as simple as possible by reusing what Claude Code already provides. The window where you run `/rsearch` acts as **Main** (locking goals, dispatching work, approving rule edits), coordinating three background sessions: **Worker** runs experiments, **Advisor** audits evidence and accepts results, and **Flower** tracks overhead and proposes process fixes.
 
 ## Four aspects of search
 
-The goal is to scale token use continuously and reliably: make attempts comparable, advance independent experiments, use evidence to choose, and carry useful work across sessions.
+The goal is to scale tokens steadily over hours or days, which comes down to four things:
 
 <table>
   <tr><th>Search space</th><th>Search speed</th></tr>
@@ -23,8 +23,8 @@ The goal is to scale token use continuously and reliably: make attempts comparab
     <td><img src="docs/figures/search-speed.png" alt="Independent exploration ribbons illustrate parallel search progress." width="360"></td>
   </tr>
   <tr>
-    <td>Define what can change and keep attempts comparable.</td>
-    <td>Let ready experiments advance without waiting for the batch.</td>
+    <td valign="top">Lock <code>OKR.md</code> to keep the scoring ruler fixed while leaving <code>search.yaml</code> open to new dimensions, with per-batch snapshots and isolated scoring.</td>
+    <td valign="top">Keep the primary Worker non-blocking, delegate independent long lanes to dedicated sub-workers, and run candidates in parallel with Dynamic Workflows.</td>
   </tr>
   <tr><th>Search efficiency</th><th>Search continuity</th></tr>
   <tr>
@@ -32,51 +32,41 @@ The goal is to scale token use continuously and reliably: make attempts comparab
     <td><img src="docs/figures/search-continuity.png" alt="An exploration trace resumes across successive work periods." width="360"></td>
   </tr>
   <tr>
-    <td>Use feedback to decide where the next tokens should go.</td>
-    <td>Resume from retained findings rather than restart the search.</td>
+    <td valign="top">Run Advisor on a stronger model to audit plans against raw evidence, catch mistakes early, and steer toward better directions.</td>
+    <td valign="top">Flower tracks idle waits and review delays across Worker and Advisor to refine rules; all state lives on disk for cross-session resume and auto-recovery.</td>
   </tr>
 </table>
 
-## How a run works
+## Roles
 
-1. **Fix the scoring rules before searching.** For the example above, reaching 80 is one key result (KR); keeping the evaluation data unchanged is another. Each gets a check command in `OKR.md`. The launcher tests the checks, then locks them, their scripts and the search space (`search.yaml`) together. Both the baseline and later candidates are judged by the same rules within that version.
-2. **Try alternatives without waiting for the whole batch.** The worker runs independent candidates in separate project copies and scores each as soon as it is ready. Each batch records its hypothesis and the version of the advice it used. The advisor reviews new evidence every 30 minutes by default, steering the next batch without blocking or approving each experiment.
-3. **Verify the merged result.** A candidate scoring 81 is promising, not proof that the project is done. The locked checks run again after the worker merges it. If review is enabled, the advisor verifies the deliverable before accepting it. Use `--stop` to pause a run without losing its records.
+| Role | Decides | Never does |
+|---|---|---|
+| **Main** (launch window) | Locks goals, dispatches/revises tasks, approves rule edits, recovers sessions | Does not run experiments or block waiting in the foreground |
+| **Worker** (primary + sub-workers) | Expands the search space, delegates long lanes to sub-workers, runs experiments and files receipts | Cannot edit locked checks or rules, cannot self-accept |
+| **Advisor** (strong background model) | Audits raw evidence, recommends directions, vetoes invalid artifacts, runs final acceptance | Does not micromanage routine scheduling |
+| **Flower** (efficiency observer) | Measures Worker & Advisor idle wait and review latency, proposes rule edits to Main and verifies impact | Does not direct execution or modify jobs/rules directly |
 
 ## Get started
 
-On Linux, sign in to a Claude Code CLI that supports background sessions (`--bg`). From the directory containing `rsearch/`, install the skill and its Python dependency:
+Copy `rsearch` into Claude Code's skills directory (the helper scripts currently require Linux, Python 3.12, and `PyYAML`):
 
 ```sh
-python3.12 -m pip install PyYAML
 mkdir -p ~/.claude/skills
 cp -r rsearch ~/.claude/skills/
 ```
 
-In Claude Code, enter the `/rsearch` goal above with your project path. The launcher returns both session names and sets up a 30-minute progress check.
-
-| To… | Use |
-|---|---|
-| Check progress now | `/rsearch watch /data/proj` in Claude Code |
-| Open the worker or advisor | `claude attach <session-name>` in a terminal |
-| Pause or resume both sessions | `~/.claude/skills/rsearch/bin/rsearch-run /data/proj --stop` or `--go` |
-
-## Get experiment and resource updates
-
-`/rsearch watch` checks the project once; `/loop` repeats it. To change the default schedule, cancel the existing check for this project and give `/loop` the interval and details you want:
+Then start a run in Claude Code with `/rsearch`, naming the project path, target, and constraints:
 
 ```text
-/loop 1h /rsearch watch /data/proj and report new candidate scores, changes in which KRs pass, and GPU use from the project's job queue.
+/rsearch Raise the validation score in /data/proj to at least 80 without changing the evaluation data.
 ```
 
-`rsearch-run DIR --status --json` separates acceptance (`status`) from actual output (`health.lanes`). Give each long-running KR an [output signal](template/FORMAT.md#output-signals): for example, completed iterations for a training job and scored samples for an evaluation. The sampler keeps checking when the foreground session closes. It flags either lane independently; obtaining a new job ID is not a completed iteration. An alert's `handoff` shows whether a role has claimed it and when it will check again.
+Day-to-day interaction happens in Claude Code; the underlying status, work, and governance scripts are called by the agents themselves:
 
-Scores come from rsearch; resource figures need a source you can query. A missing session can be recovered, but a pending permission request is never approved or restarted for you. After a machine restart, use `/rsearch watch /data/proj` and recreate the reporting schedule.
+- **Check progress**: Ask in the launch window, or run `/rsearch watch /data/proj` (pair with `/loop` for periodic updates).
+- **Steer mid-run**: Share new ideas, adjust constraints, or pause/resume directly in the Main window.
+- **Inspect a background session** (optional): Run `claude attach <session-name>` in a terminal.
 
-**Configuration:** Override [the defaults](config.yaml) in `DIR/.rsearch/config.yaml` to change models, concurrency or the advisor interval. `budget` is optional reference-only metadata and never halts a run (use `--stop` to pause explicitly). Check commands run as your account; review them before locking.
+To override models, patrol intervals, or concurrency per project, edit `DIR/.rsearch/config.yaml` (defaults in [config.yaml](config.yaml)). Check commands run as your account; review them before locking.
 
-**Upgrading an existing run:** check `sessions.*.generated_policy` with `--status --json`. At a safe stopping point, the owner can run `rsearch-run DIR --reload` to apply new settings to stale or unverified roles, or discard an obsolete `AskUserQuestion` without answering it. Current sessions, local file edits and permission or trust prompts are left alone. Unlike `--go`, reload never ends a pause.
-
-Run the tests with `python3.12 -B -m unittest discover -s tests` (no model or network required).
-
-[Goal and check format](template/FORMAT.md) · [MIT license](LICENSE)
+[Goal & governance format](template/FORMAT.md) · [MIT license](LICENSE)
